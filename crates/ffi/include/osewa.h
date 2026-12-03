@@ -179,6 +179,12 @@ osewa_session *osewa_open_dialed(const osewa_open_options *opts, const osewa_dia
                                  osewa_callbacks cb, char **err);
 osewa_link *osewa_link_open_dialed(const osewa_link_options *opts, const osewa_dialer *dialer,
                                    osewa_callbacks cb, char **err);
+/* osewa_kill_id / osewa_reconcile over dialer's route: the one connection
+   they open is dialed (QUIC when opts->quic_port is set, else WebSocket),
+   never resolved or opened by the OS. dialer NULL = the plain call. */
+int32_t osewa_kill_id_dialed(const osewa_open_options *opts, const osewa_dialer *dialer, char **err);
+int32_t osewa_reconcile_dialed(const osewa_open_options *opts, const osewa_dialer *dialer,
+                               const char *keep_json, char **out, char **err);
 /* A session on l's connection: opts' addr, server_key, quic_port,
    device_key, client_id and device_name are ignored. osewa_pause, osewa_wake
    and osewa_network_changed on it act on the link, so on all its sessions. */

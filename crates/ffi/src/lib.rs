@@ -273,6 +273,17 @@ pub unsafe extern "C" fn osewa_kill(s: *mut OsewaSession) {
 /// opts points to a valid osewa_open_options; err is NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn osewa_kill_id(opts: *const OpenOptions, err: *mut *mut c_char) -> i32 {
+    unsafe { osewa_kill_id_dialed(opts, std::ptr::null(), err) }
+}
+
+/// osewa_kill_id over an overlay route (rjyo/moshi#829): the connection
+/// comes from dialer and the address's host is never resolved. dialer NULL
+/// is osewa_kill_id.
+///
+/// # Safety
+/// As osewa_kill_id; dialer NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn osewa_kill_id_dialed(opts: *const OpenOptions, dialer: *const dialer::CDialerStruct, err: *mut *mut c_char) -> i32 {
     guard(ERR, || {
         let fail = |msg: &str| {
             if !err.is_null() {
@@ -281,7 +292,12 @@ pub unsafe extern "C" fn osewa_kill_id(opts: *const OpenOptions, err: *mut *mut 
             ERR
         };
         let Some(o) = (unsafe { opts.as_ref() }) else { return fail("osewa: no options") };
-        let r = unsafe { options::read(o) }.and_then(session::kill_id);
+        let r = unsafe { options::read(o) }
+            .map(|mut o| {
+                o.cfg.overlay = unsafe { dialer::CDialer::from_c(dialer) };
+                o
+            })
+            .and_then(session::kill_id);
         match r {
             Ok(()) => 0,
             Err(e) => fail(&e),
@@ -298,6 +314,21 @@ pub unsafe extern "C" fn osewa_kill_id(opts: *const OpenOptions, err: *mut *mut 
 /// string; out and err are NULL or writable.
 #[no_mangle]
 pub unsafe extern "C" fn osewa_reconcile(opts: *const OpenOptions, keep_json: *const c_char, out: *mut *mut c_char, err: *mut *mut c_char) -> i32 {
+    unsafe { osewa_reconcile_dialed(opts, std::ptr::null(), keep_json, out, err) }
+}
+
+/// osewa_reconcile over an overlay route (see osewa_kill_id_dialed).
+///
+/// # Safety
+/// As osewa_reconcile; dialer NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn osewa_reconcile_dialed(
+    opts: *const OpenOptions,
+    dialer: *const dialer::CDialerStruct,
+    keep_json: *const c_char,
+    out: *mut *mut c_char,
+    err: *mut *mut c_char,
+) -> i32 {
     guard(ERR, || {
         let fail = |msg: &str| {
             if !err.is_null() {
@@ -313,7 +344,11 @@ pub unsafe extern "C" fn osewa_reconcile(opts: *const OpenOptions, keep_json: *c
             Ok(k) => k,
             Err(e) => return fail(&format!("osewa: keep_json: {e}")),
         };
-        match unsafe { options::read(o) }.and_then(|o| session::reconcile(o, keep)) {
+        let r = unsafe { options::read(o) }.and_then(|mut o| {
+            o.cfg.overlay = unsafe { dialer::CDialer::from_c(dialer) };
+            session::reconcile(o, keep)
+        });
+        match r {
             Ok(j) => {
                 if !out.is_null() {
                     unsafe { *out = into_c(&j) };
