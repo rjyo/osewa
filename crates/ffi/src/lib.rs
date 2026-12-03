@@ -18,11 +18,12 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
-mod dialer;
+pub mod dialer;
 mod link;
 mod options;
 mod session;
 
+pub use dialer::{CDialerStruct as OsewaDialer, DialResult as OsewaDialResult};
 pub use options::{LinkOptions, OpenOptions};
 pub use session::{Callbacks, CLOSED, CONNECTED, CONNECTING, INPUT_MAX, RECONNECTING};
 
