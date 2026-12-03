@@ -161,6 +161,11 @@ pub struct Config {
     pub race_after: Option<Duration>,
     /// Bounds one attempt of a Link to connect. None is the default, 3 s.
     pub attempt_timeout: Option<Duration>,
+    /// Reach the server over an in-app overlay network (rjyo/moshi#829):
+    /// the WebSocket's TCP and QUIC's UDP come from this route's dialer,
+    /// the URL's host is never resolved, and no OS socket is opened for
+    /// the connection. `quic_port` / the URL's port pick the ports.
+    pub overlay: Option<Arc<dyn osewa_carrier::overlay::Dialer>>,
 
     pub(crate) knobs: Knobs,
 }
@@ -174,6 +179,7 @@ impl fmt::Debug for Config {
             .field("client_id", &self.client_id)
             .field("name", &self.name)
             .field("race_after", &self.race_after)
+            .field("overlay", &self.overlay.as_ref().map(|d| d.route().to_string()))
             .finish_non_exhaustive()
     }
 }

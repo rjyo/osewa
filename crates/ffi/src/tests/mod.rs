@@ -16,6 +16,7 @@ use osewa_wire as wire;
 use crate::*;
 
 mod api;
+mod dialed;
 mod link;
 mod options;
 

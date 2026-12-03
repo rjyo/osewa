@@ -16,6 +16,7 @@ osewa-wire.workspace = true
 osewa-auth.workspace = true
 # No ssh to run in an app: without install and login.
 osewa-client = { path = "../client", default-features = false }
+osewa-carrier.workspace = true
 osewa-mirror.workspace = true
 osewa-vt.workspace = true
 serde.workspace = true

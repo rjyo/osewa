@@ -1,7 +1,7 @@
 //! A client and server over loopback QUIC.
 
 use std::os::fd::AsRawFd;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::Duration;
 
 use osewa_auth::{Device, Devices, Identity};
@@ -603,4 +603,162 @@ async fn far_link_throughput() {
     let cwnd = w.await.unwrap().connection().stats().path.cwnd;
     let rate = got as f64 / t0.elapsed().as_secs_f64() / 1e6;
     eprintln!("120 ms link: {rate:.1} MB/s; {marks:?}; cwnd {cwnd}");
+}
+
+// ---- over an overlay route (rjyo/moshi#829) ----
+
+/// A stand-in for the overlay runtime: each UDP dial is a socketpair whose
+/// far end is relayed to `server` over loopback UDP, dropping datagrams over
+/// the 1252-byte budget whole, as the runtime does. Its liveness ends are
+/// kept so a test can end the flow.
+#[derive(Debug)]
+struct RelayDialer {
+    server: SocketAddr,
+    ctl_far: std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>,
+    dials: AtomicU32,
+    oversize: Arc<AtomicU32>,
+}
+
+struct RelayOp(Arc<RelayDialer>);
+
+impl crate::overlay::Dialer for Arc<RelayDialer> {
+    fn route(&self) -> &str {
+        "test-route"
+    }
+    fn op(&self) -> Box<dyn crate::overlay::DialOp> {
+        Box::new(RelayOp(self.clone()))
+    }
+}
+
+impl crate::overlay::DialOp for RelayOp {
+    fn dial(&self, proto: crate::overlay::Proto, _port: u16, _t: Duration) -> Result<crate::overlay::Dialed, crate::overlay::DialError> {
+        assert_eq!(proto, crate::overlay::Proto::Udp);
+        self.0.dials.fetch_add(1, Ordering::SeqCst);
+        let (near, far) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let (ctl_near, ctl_far) = std::os::unix::net::UnixStream::pair().unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.connect(self.0.server).unwrap();
+        let (far2, udp2) = (far.try_clone().unwrap(), udp.try_clone().unwrap());
+        far.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        udp2.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let alive = Arc::new(AtomicBool::new(true));
+        let (a1, a2) = (alive.clone(), alive.clone());
+        let over = self.0.oversize.clone();
+        std::thread::spawn(move || {
+            let mut b = vec![0u8; 65536];
+            while a1.load(Ordering::Relaxed) {
+                if let Ok(n) = far.recv(&mut b) {
+                    if n > 1252 {
+                        over.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let _ = udp.send(&b[..n]);
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut b = vec![0u8; 65536];
+            while a2.load(Ordering::Relaxed) {
+                if let Ok(n) = udp2.recv(&mut b) {
+                    if far2.send(&b[..n]).is_err() {
+                        a2.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        // The flow lives while the test keeps ctl_far; dropping it ends both.
+        let watch = ctl_far.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut b = [0u8; 1];
+            let _ = std::io::Read::read(&mut &watch, &mut b);
+            alive.store(false, Ordering::Relaxed);
+        });
+        self.0.ctl_far.lock().unwrap().push(ctl_far);
+        Ok(crate::overlay::Dialed { fd: near.into(), ctl: Some(ctl_near.into()), max_datagram: 1252, peer_ip: "100.64.0.7".parse().unwrap() })
+    }
+    fn cancel(&self) {}
+}
+
+async fn overlay_pair() -> (Conn, Conn, Arc<RelayDialer>, Endpoint, Keys) {
+    let k = keys();
+    let (ep, mut conns) = listen(&k, true, Congestion::Cubic);
+    let relay = Arc::new(RelayDialer {
+        server: ep.local_addr().unwrap(),
+        ctl_far: Default::default(),
+        dials: AtomicU32::new(0),
+        oversize: Arc::new(AtomicU32::new(0)),
+    });
+    let d: Arc<dyn crate::overlay::Dialer> = Arc::new(relay.clone());
+    let cli = tokio::time::timeout(
+        Duration::from_secs(10),
+        dial_overlay(&d, 4433, osewa_auth::client_config(&k.device, k.server.public()), Congestion::Cubic),
+    )
+    .await
+    .expect("overlay dial timed out")
+    .unwrap();
+    cli.write(&frame(wire::TYPE_HELLO, 0, b"{}")).await.unwrap();
+    let srv = conns.recv().await.unwrap();
+    assert_eq!(read(&srv).await, frame(wire::TYPE_HELLO, 0, b"{}"));
+    (srv, cli, relay, ep, k)
+}
+
+#[tokio::test]
+async fn overlay_carries_frames_within_the_budget() {
+    let (srv, cli, relay, _ep, _k) = overlay_pair().await;
+    for n in [1usize, 65_536, 200_000] {
+        let f = frame(wire::TYPE_OUTPUT, 1, &text(n));
+        srv.write(&f).await.unwrap();
+        assert_eq!(read(&cli).await, f);
+        let f = frame(wire::TYPE_INPUT, 1, &text(n));
+        cli.write(&f).await.unwrap();
+        assert_eq!(read(&srv).await, f);
+    }
+    // MTU discovery ran, capped at the flow's budget: nothing was dropped
+    // for size, and the path MTU never passed 1252.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mtu = cli.0.qc.stats().path.current_mtu;
+    assert!(mtu <= 1252, "path MTU {mtu} over the overlay budget");
+    assert_eq!(relay.oversize.load(Ordering::Relaxed), 0, "a datagram exceeded the budget");
+    assert_eq!(relay.dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn overlay_flow_end_ends_the_connection() {
+    let (_srv, cli, relay, _ep, _k) = overlay_pair().await;
+    let t = std::time::Instant::now();
+    // The runtime ends the flow: its liveness end shuts.
+    for c in relay.ctl_far.lock().unwrap().iter() {
+        unsafe { libc::shutdown(c.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+    let r = tokio::time::timeout(Duration::from_secs(5), cli.read()).await.expect("connection outlived its flow");
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn overlay_dial_error_is_typed_and_final() {
+    #[derive(Debug)]
+    struct Refuse;
+    struct Op;
+    impl crate::overlay::Dialer for Refuse {
+        fn route(&self) -> &str {
+            "r"
+        }
+        fn op(&self) -> Box<dyn crate::overlay::DialOp> {
+            Box::new(Op)
+        }
+    }
+    impl crate::overlay::DialOp for Op {
+        fn dial(&self, _: crate::overlay::Proto, _: u16, _: Duration) -> Result<crate::overlay::Dialed, crate::overlay::DialError> {
+            Err(crate::overlay::DialError { code: 8, name: "unknown_name".into(), msg: "not a peer".into() })
+        }
+        fn cancel(&self) {}
+    }
+    let k = keys();
+    let d: Arc<dyn crate::overlay::Dialer> = Arc::new(Refuse);
+    let e = dial_overlay(&d, 4433, osewa_auth::client_config(&k.device, k.server.public()), Congestion::Cubic)
+        .await
+        .err()
+        .expect("must fail");
+    assert!(e.to_string().contains("unknown_name"), "{e}");
 }

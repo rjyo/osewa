@@ -587,6 +587,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "osewa-auth",
+ "osewa-carrier",
  "osewa-client",
  "osewa-ghostty",
  "osewa-holder",

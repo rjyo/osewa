@@ -20,6 +20,8 @@ mod frames;
 #[cfg(test)]
 mod tests;
 mod udp;
+mod overlay_socket;
+pub use overlay_socket::{OverlaySocket, OverlayStats};
 
 use std::collections::HashMap;
 use std::io;
@@ -233,6 +235,66 @@ pub async fn dial(addr: &str, tls: rustls::ClientConfig, cc: Congestion) -> io::
     let bind: SocketAddr = if target.is_ipv6() { "[::]:0".parse().unwrap() } else { "0.0.0.0:0".parse().unwrap() };
     let mut ep = endpoint(UdpSocket::bind(bind)?, None)?;
     ep.set_default_client_config(client_config(tls, cc)?);
+    connect_racing(ep, target, name).await
+}
+
+/// Connects over an overlay route (rjyo/moshi#829): the UDP flow comes from
+/// the route's dialer, the endpoint runs on it ([`OverlaySocket`]), and
+/// path MTU discovery stops at the flow's datagram budget. The host is
+/// never resolved; the pin authenticates the server. Attempts race on the
+/// one flow as [`dial`]'s do, and dropping the future drops the flow.
+pub async fn dial_overlay(
+    dialer: &Arc<dyn crate::overlay::Dialer>,
+    port: u16,
+    tls: rustls::ClientConfig,
+    cc: Congestion,
+) -> io::Result<Conn> {
+    let flow = crate::overlay::dial(dialer, crate::overlay::Proto::Udp, port, OVERLAY_DIAL_TIMEOUT).await?;
+    let sock = Arc::new(OverlaySocket::new(flow, port)?);
+    let liveness = sock.liveness()?;
+    let target = sock.peer();
+    let max = u16::try_from(sock.max_datagram()).unwrap_or(u16::MAX);
+    tokio::runtime::Handle::try_current().map_err(|_| io::Error::other("quic: no async runtime"))?;
+    let mut ep = Endpoint::new_with_abstract_socket(EndpointConfig::default(), None, sock, Arc::new(udp::Tokio))?;
+    let mut cfg = client_config(tls, cc)?;
+    let mut t = transport(cc);
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(max.max(1200));
+    t.mtu_discovery_config(Some(mtud));
+    cfg.transport_config(Arc::new(t));
+    ep.set_default_client_config(cfg);
+    let conn = connect_racing(ep, target, "osewa").await?;
+    // The flow's end closes the connection at once; the watcher goes when
+    // the connection does (Conn's drop closes it), so it holds nothing.
+    let qc = conn.0.qc.clone();
+    tokio::spawn(async move {
+        let ended = async {
+            loop {
+                if liveness.readable().await.is_err() {
+                    return;
+                }
+                let mut b = [0u8; 1];
+                match liveness.try_read(&mut b) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    _ => return,
+                }
+            }
+        };
+        tokio::select! {
+            _ = ended => qc.close(VarInt::from_u32(0), b"overlay flow ended"),
+            _ = qc.closed() => {}
+        }
+    });
+    Ok(conn)
+}
+
+/// Bounds one overlay UDP dial: a netstack bind, quick unless the node is
+/// down, and a down node fails fast with a typed error.
+const OVERLAY_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Starts a connect attempt every RACE_AFTER until one succeeds (see
+/// [`dial`]), then opens the main stream.
+async fn connect_racing(ep: Endpoint, target: SocketAddr, name: &str) -> io::Result<Conn> {
 
     // Dropping the set aborts every attempt still in it, so a dial its
     // caller gave up on (a timeout, a race the WebSocket won) stops

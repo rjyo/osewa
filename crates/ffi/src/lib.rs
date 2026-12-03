@@ -18,6 +18,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
 
+mod dialer;
 mod link;
 mod options;
 mod session;
@@ -73,6 +74,37 @@ pub unsafe extern "C" fn osewa_open(opts: *const OpenOptions, cb: Callbacks, err
         let Some(o) = (unsafe { opts.as_ref() }) else { return fail("osewa: no options") };
         match unsafe { options::read(o) } {
             Ok(o) => Box::into_raw(Box::new(OsewaSession(Handle::open(o, cb, None)))),
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// osewa_open over an overlay route (rjyo/moshi#829): both carriers come
+/// from dialer and the address's host is never resolved. dialer NULL is
+/// osewa_open. The dialer is copied and retained (see osewa.h).
+///
+/// # Safety
+/// As osewa_open; dialer NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn osewa_open_dialed(
+    opts: *const OpenOptions,
+    dialer: *const dialer::CDialerStruct,
+    cb: Callbacks,
+    err: *mut *mut c_char,
+) -> *mut OsewaSession {
+    guard(std::ptr::null_mut(), || {
+        let fail = |msg: &str| {
+            if !err.is_null() {
+                unsafe { *err = into_c(msg) };
+            }
+            std::ptr::null_mut()
+        };
+        let Some(o) = (unsafe { opts.as_ref() }) else { return fail("osewa: no options") };
+        match unsafe { options::read(o) } {
+            Ok(mut o) => {
+                o.cfg.overlay = unsafe { dialer::CDialer::from_c(dialer) };
+                Box::into_raw(Box::new(OsewaSession(Handle::open(o, cb, None))))
+            }
             Err(e) => fail(&e),
         }
     })
@@ -309,6 +341,35 @@ pub unsafe extern "C" fn osewa_link_open(opts: *const LinkOptions, cb: Callbacks
         let Some(o) = (unsafe { opts.as_ref() }) else { return fail("osewa: no options") };
         match unsafe { options::read_link(o) } {
             Ok(cfg) => Box::into_raw(Box::new(OsewaLink(LinkHandle::open(cfg, cb)))),
+            Err(e) => fail(&e),
+        }
+    })
+}
+
+/// osewa_link_open over an overlay route (see osewa_open_dialed).
+///
+/// # Safety
+/// As osewa_link_open; dialer NULL or valid.
+#[no_mangle]
+pub unsafe extern "C" fn osewa_link_open_dialed(
+    opts: *const LinkOptions,
+    dialer: *const dialer::CDialerStruct,
+    cb: Callbacks,
+    err: *mut *mut c_char,
+) -> *mut OsewaLink {
+    guard(std::ptr::null_mut(), || {
+        let fail = |msg: &str| {
+            if !err.is_null() {
+                unsafe { *err = into_c(msg) };
+            }
+            std::ptr::null_mut()
+        };
+        let Some(o) = (unsafe { opts.as_ref() }) else { return fail("osewa: no options") };
+        match unsafe { options::read_link(o) } {
+            Ok(mut cfg) => {
+                cfg.overlay = unsafe { dialer::CDialer::from_c(dialer) };
+                Box::into_raw(Box::new(OsewaLink(LinkHandle::open(cfg, cb))))
+            }
             Err(e) => fail(&e),
         }
     })

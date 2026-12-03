@@ -186,6 +186,14 @@ pub(crate) async fn dial(cfg: &Config) -> Result<Dialed> {
 /// caller bounds it with its own timeout.
 async fn dial_quic(addr: &str, cfg: &Config) -> Result<Transport> {
     let tls = cfg.tls.clone().ok_or_else(|| Error::Other("osewa: Config.tls is required".into()))?;
+    if let Some(d) = &cfg.overlay {
+        let port = addr
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .ok_or_else(|| Error::Other(format!("osewa: no port in {addr}")))?;
+        let c = quic::dial_overlay(d, port, Arc::unwrap_or_clone(tls), quic::Congestion::from_env()).await?;
+        return Ok(Transport::Quic(c));
+    }
     let c = quic::dial(addr, Arc::unwrap_or_clone(tls), quic::Congestion::from_env()).await?;
     Ok(Transport::Quic(c))
 }
@@ -245,10 +253,38 @@ async fn dial_ws(cfg: &Config) -> Result<(Transport, DialStats)> {
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let name = ServerName::try_from(t.host.clone()).map_err(|e| Error::Other(format!("osewa: {}: {e}", t.host)))?;
     let after = cfg.race_after.unwrap_or(RACE_AFTER);
-    let (stream, stats) = race_tls(Arc::new(tls), name, &t.authority, after, cfg.knobs.dial.clone()).await?;
+    let tcp = match (&cfg.knobs.dial, &cfg.overlay) {
+        (Some(d), _) => Some(d.clone()),
+        (None, Some(o)) => Some(overlay_tcp(o.clone())),
+        (None, None) => None,
+    };
+    let (stream, stats) = race_tls(Arc::new(tls), name, &t.authority, after, tcp).await?;
     let conn = ws::dial(stream, &t.authority).await.map_err(|e| Error::Other(e.to_string()))?;
     Ok((Transport::Ws(conn), stats))
 }
+
+/// The WebSocket's TCP over an overlay route: the port from host:port, the
+/// stream from the route's dialer. TCP_NODELAY and TCP_NOTSENT_LOWAT don't
+/// apply to the AF_UNIX stream (the overlay's userspace TCP carries the
+/// segments); nothing here resolves the host.
+fn overlay_tcp(d: Arc<dyn osewa_carrier::overlay::Dialer>) -> TcpDial {
+    Arc::new(move |addr: String| {
+        let d = d.clone();
+        Box::pin(async move {
+            let port = addr
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("osewa: no port in {addr}")))?;
+            let flow = osewa_carrier::overlay::dial(&d, osewa_carrier::overlay::Proto::Tcp, port, OVERLAY_TCP_TIMEOUT).await?;
+            let s = std::os::unix::net::UnixStream::from(flow.fd);
+            s.set_nonblocking(true)?;
+            Ok(Box::new(tokio::net::UnixStream::from_std(s)?) as Box<dyn Io>)
+        })
+    })
+}
+
+/// Bounds one overlay TCP dial (the attempt timeout bounds the whole).
+const OVERLAY_TCP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Connects TCP for real: no Nagle (a keystroke must not wait for an ACK),
 /// and little unsent data in the kernel, so what the writer queues next (a

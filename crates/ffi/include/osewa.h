@@ -139,6 +139,46 @@ typedef struct osewa_link_options {
 } osewa_link_options;
 
 osewa_link *osewa_link_open(const osewa_link_options *opts, osewa_callbacks cb, char **err);
+
+/* An overlay route (an in-app network such as a tailnet, rjyo/moshi#829):
+   the WebSocket's TCP and QUIC's UDP come from `dial`, the address's host is
+   never resolved, and no OS socket is opened for the connection. Same layout
+   and rules as rt-core's RtDialer, so one struct serves both libraries.
+   - dial(ctx, op, route, proto 1 TCP | 2 UDP, port, timeout_ms, out, err,
+     errlen): 0 and *out filled (fds then owned by osewa), or a nonzero
+     MO_E_* code with a message in err. Returns promptly once op is cancelled.
+     UDP: out->fd is a connected AF_UNIX SOCK_DGRAM socket (one datagram per
+     send, at most max_datagram bytes) and out->ctl_fd a liveness stream
+     whose EOF ends the flow.
+   - op_new / op_cancel / op_free: a cancel handle per dial (0 = none).
+   - retain / release: called once per holder; ctx stays valid until the
+     last release. route is copied. */
+typedef struct osewa_dial_result {
+  int32_t fd;
+  int32_t ctl_fd;
+  uint32_t max_datagram;
+  uint32_t reserved;
+  uint64_t node_generation;
+  char peer_ip[64];
+} osewa_dial_result;
+typedef struct osewa_dialer {
+  int32_t (*dial)(void *ctx, uint64_t op, const char *route, int32_t proto, uint16_t port,
+                  uint32_t timeout_ms, osewa_dial_result *out, char *err, size_t errlen);
+  uint64_t (*op_new)(void *ctx);
+  void (*op_cancel)(void *ctx, uint64_t op);
+  void (*op_free)(void *ctx, uint64_t op);
+  void (*retain)(void *ctx);
+  void (*release)(void *ctx);
+  void *ctx;
+  const char *route;
+} osewa_dialer;
+
+/* osewa_open / osewa_link_open over dialer's route; dialer NULL = the
+   plain call. */
+osewa_session *osewa_open_dialed(const osewa_open_options *opts, const osewa_dialer *dialer,
+                                 osewa_callbacks cb, char **err);
+osewa_link *osewa_link_open_dialed(const osewa_link_options *opts, const osewa_dialer *dialer,
+                                   osewa_callbacks cb, char **err);
 /* A session on l's connection: opts' addr, server_key, quic_port,
    device_key, client_id and device_name are ignored. osewa_pause, osewa_wake
    and osewa_network_changed on it act on the link, so on all its sessions. */
