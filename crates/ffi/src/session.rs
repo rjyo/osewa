@@ -670,9 +670,10 @@ pub fn fatal(e: &Error) -> Option<String> {
 /// enrolled there (the server's alert). Neither fixes itself.
 fn unauthorized(e: &Error) -> bool {
     // The errors come stringified through the carrier (auth/src/tls.rs
-    // words the pin check; rustls the server's refusal).
+    // words the pin check; rustls the server's refusal over WS, quinn's
+    // close with the server's TLS alert over QUIC).
     let s = e.to_string();
-    s.contains("does not match pin") || s.contains("received fatal alert")
+    s.contains("does not match pin") || s.contains("received fatal alert") || s.contains("aborted by peer: the cryptographic handshake failed")
 }
 
 /// Bounds osewa_kill_id: a dial, then one request.

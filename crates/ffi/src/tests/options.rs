@@ -57,3 +57,18 @@ fn fatal_errors() {
     assert_eq!(fatal(&osewa_client::Error::Closed(Some("reset".into()))), None);
     assert_eq!(fatal(&osewa_client::Error::Io(std::sync::Arc::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)))), None);
 }
+
+/// A server refusing this device is unauthorized over either carrier: WS
+/// sees rustls's alert, QUIC quinn's close carrying it (both as a server
+/// reports them; the race reports QUIC's).
+#[test]
+fn refusals_are_unauthorized() {
+    for why in [
+        "received fatal alert: HandshakeFailure",
+        "aborted by peer: the cryptographic handshake failed: error 40: other error: auth: device not enrolled",
+    ] {
+        let e = osewa_client::Error::Closed(Some(why.into()));
+        assert!(fatal(&e).is_some_and(|w| w.starts_with("unauthorized: ")), "{why}: {:?}", fatal(&e));
+    }
+    assert_eq!(fatal(&osewa_client::Error::Closed(Some("timed out".into()))), None);
+}
