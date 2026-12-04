@@ -63,6 +63,21 @@ fn v0_key_loads() {
     assert!(v0.starts_with(header) && rs.starts_with(header), "{rs}");
 }
 
+// ring's generate_pkcs8 writes PKCS#8 v2 with the public key under an
+// explicit [1] tag, which aws-lc-rs rejects; a key imported in that layout
+// must keep its identity, and serve TLS.
+#[test]
+fn ring_v2_key_loads() {
+    let t = TempDir::new();
+    let path = t.0.join("server.key");
+    fixture("ring-v2.key", &path);
+    let id = Identity::load_or_create(&path).unwrap();
+    assert_eq!(encode_key(&id.public()), read_fixture("ring-v2.pub").trim());
+    let d = Devices::new(t.0.join("devices"));
+    let _ = osewa_auth::server_config(&id, &d);
+    let _ = osewa_auth::client_config(&id, id.public());
+}
+
 #[test]
 fn v0_devices_load_and_rewrite_identically() {
     let t = TempDir::new();

@@ -18,6 +18,21 @@ pub type PublicKey = [u8; 32];
 const PKCS8_PREFIX: [u8; 16] =
     [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
 
+/// ring's generate_pkcs8 layout, PKCS#8 v2 with the public key under an
+/// explicit [1] tag, up to the seed and between seed and public key.
+/// aws-lc-rs refuses it, but an imported key may be in it.
+const RING_V2_PREFIX: [u8; 16] =
+    [0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+const RING_V2_MIDDLE: [u8; 5] = [0xa1, 0x23, 0x03, 0x21, 0x00];
+
+/// The seed and public key of a key in ring's v2 layout.
+fn ring_v2(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = der.strip_prefix(&RING_V2_PREFIX[..])?;
+    let (seed, rest) = rest.split_at_checked(32)?;
+    let public = rest.strip_prefix(&RING_V2_MIDDLE[..])?;
+    (public.len() == 32).then_some((seed, public))
+}
+
 /// This process's long-term key.
 pub struct Identity {
     pkcs8: Vec<u8>,
@@ -54,8 +69,17 @@ impl Identity {
 
     /// An identity from a PKCS#8 (v1 or v2) Ed25519 private key.
     pub fn from_pkcs8(der: Vec<u8>) -> Result<Identity, Error> {
-        let kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
-            .map_err(|e| Error::Msg(format!("not an Ed25519 PKCS#8 key ({e})")))?;
+        let bad = |e| Error::Msg(format!("not an Ed25519 PKCS#8 key ({e})"));
+        let (kp, der) = match Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der) {
+            Ok(kp) => (kp, der),
+            Err(e) => {
+                let Some((seed, public)) = ring_v2(&der) else { return Err(bad(e)) };
+                let kp = Ed25519KeyPair::from_seed_and_public_key(seed, public).map_err(bad)?;
+                // TLS parses the key again (rcgen, rustls), with the same
+                // parser that refused it: hand them the v1 form.
+                (kp, [&PKCS8_PREFIX[..], seed].concat())
+            }
+        };
         let public = kp.public_key().as_ref().try_into().expect("Ed25519 public key is 32 bytes");
         Ok(Identity { pkcs8: der, public })
     }
@@ -155,6 +179,18 @@ mod tests {
         write_mode(&path, b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n", 0o600);
         assert!(Identity::load_or_create(&path).is_err(), "bad PKCS#8 loaded");
         assert!(Identity::load_or_create(t.path()).is_err(), "directory loaded as key");
+    }
+
+    // A ring v2 key whose public half isn't its seed's is refused, not
+    // trusted: the pin would otherwise name a key the TLS layer can't prove.
+    #[test]
+    fn ring_v2_public_must_match_seed() {
+        let id = Identity::generate();
+        let seed = &id.pkcs8()[PKCS8_PREFIX.len()..];
+        let v2 = |public: &[u8]| [&RING_V2_PREFIX[..], seed, &RING_V2_MIDDLE[..], public].concat();
+        assert_eq!(Identity::from_pkcs8(v2(&id.public())).unwrap().public(), id.public());
+        let other = Identity::generate().public();
+        assert!(Identity::from_pkcs8(v2(&other)).is_err(), "mismatched public key accepted");
     }
 
     #[test]

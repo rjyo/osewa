@@ -396,7 +396,8 @@ pub(crate) mod tests {
         assert_eq!(kind, Some(HandshakeKind::Full));
     }
 
-    // A peer on a build without ML-KEM still connects, over X25519.
+    // A peer on a build without ML-KEM still connects, over X25519, on
+    // either side of a mixed-version rollout.
     #[test]
     fn key_exchange_falls_back_to_x25519() {
         let (server, device, srv, _t) = enrolled();
@@ -408,10 +409,24 @@ pub(crate) mod tests {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinVerifier { pin: server.public(), provider: classic }))
+            .with_custom_certificate_verifier(Arc::new(PinVerifier { pin: server.public(), provider: classic.clone() }))
             .with_client_auth_cert(certs, key)
             .unwrap();
         assert_eq!(kx(&cli, &srv).0, NamedGroup::X25519);
+
+        // And the other way: today's client against a server without it.
+        let t = TempDir::new();
+        let d = Devices::new(t.path().join("devices"));
+        d.add(Device { name: "phone".into(), key: encode_key(&device.public()) }).unwrap();
+        let (certs, key) = certificate(&server);
+        let verifier = Arc::new(DeviceVerifier { devices: d, provider: classic.clone() });
+        let old = ServerConfig::builder_with_provider(classic)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(certs, key)
+            .unwrap();
+        assert_eq!(kx(&client_config(&device, server.public()), &old).0, NamedGroup::X25519);
     }
 
     #[test]
