@@ -629,10 +629,10 @@ enrollment. The WebSocket path is `/osewa`, subprotocol `osewa.v0`.
 The key exchange is the hybrid X25519MLKEM768, offered first so a
 handshake between two current peers needs no retry. A session that
 negotiated it can't be decrypted later by an attacker who recorded it and
-gets a quantum computer afterwards. A peer without it falls back to
-X25519, which has no such protection. Authentication stays Ed25519: an
-attacker has to impersonate a peer while the handshake happens, so
-recording traffic now gains nothing against it later.
+gets a quantum computer afterwards. An older osewa build without it
+falls back to X25519, which has no such protection. Authentication stays
+Ed25519: an attacker has to impersonate a peer while the handshake
+happens, so recording traffic now gains nothing against it later.
 
 The server compresses what it sends with WebSocket permessage-deflate,
 keeping the compression context across messages (snapshots and text output

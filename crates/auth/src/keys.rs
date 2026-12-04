@@ -231,7 +231,8 @@ mod tests {
 
     /// A PKCS#8 Ed25519 key for seed: version, then what follows the seed.
     fn pkcs8(version: u8, seed: &[u8], after: &[u8]) -> Vec<u8> {
-        let mut body = vec![0x02, 0x01, version, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        let n = seed.len() as u8;
+        let mut body = vec![0x02, 0x01, version, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, n + 2, 0x04, n];
         body.extend_from_slice(seed);
         body.extend_from_slice(after);
         [&[0x30, body.len() as u8][..], &body].concat()
