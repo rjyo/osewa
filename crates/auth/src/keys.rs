@@ -18,19 +18,68 @@ pub type PublicKey = [u8; 32];
 const PKCS8_PREFIX: [u8; 16] =
     [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
 
-/// ring's generate_pkcs8 layout, PKCS#8 v2 with the public key under an
-/// explicit [1] tag, up to the seed and between seed and public key.
-/// aws-lc-rs refuses it, but an imported key may be in it.
-const RING_V2_PREFIX: [u8; 16] =
-    [0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
-const RING_V2_MIDDLE: [u8; 5] = [0xa1, 0x23, 0x03, 0x21, 0x00];
+/// One DER element: tag, then the value, with the rest of input. Lengths
+/// must be minimal, as ring required.
+fn tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (len, rest) = match first {
+        n if n < 0x80 => (n as usize, rest),
+        0x81 => {
+            let (&n, rest) = rest.split_first()?;
+            (n >= 0x80).then_some((n as usize, rest))?
+        }
+        0x82 => {
+            let (n, rest) = rest.split_first_chunk::<2>()?;
+            let n = u16::from_be_bytes(*n) as usize;
+            (n >= 0x100).then_some((n, rest))?
+        }
+        _ => return None,
+    };
+    let (value, rest) = rest.split_at_checked(len)?;
+    Some((tag, value, rest))
+}
 
-/// The seed and public key of a key in ring's v2 layout.
-fn ring_v2(der: &[u8]) -> Option<(&[u8], &[u8])> {
-    let rest = der.strip_prefix(&RING_V2_PREFIX[..])?;
-    let (seed, rest) = rest.split_at_checked(32)?;
-    let public = rest.strip_prefix(&RING_V2_MIDDLE[..])?;
-    (public.len() == 32).then_some((seed, public))
+/// The seed and, for v2, the public key of an Ed25519 PKCS#8 key, read as
+/// ring read it (pkcs8::unwrap_key__): optional attributes skipped, the
+/// public key under [1] either as RFC 5958 has it or as the explicit [1]
+/// older ring wrote, and nothing after the key. aws-lc-rs refuses some of
+/// these, and a key that loaded before must keep loading: it's on disk, or
+/// in an app's keychain.
+fn ed25519_pkcs8(der: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    const ALG: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
+    let (0x30, body, []) = tlv(der)? else { return None };
+    let (0x02, version, body) = tlv(body)? else { return None };
+    let v2 = match version {
+        [0] => false,
+        [1] => true,
+        _ => return None,
+    };
+    let (0x30, alg, body) = tlv(body)? else { return None };
+    if alg != ALG {
+        return None;
+    }
+    let (0x04, private, mut body) = tlv(body)? else { return None };
+    let (0x04, seed, []) = tlv(private)? else { return None };
+    if seed.len() != 32 {
+        return None;
+    }
+    if let Some((0xa0, _, rest)) = tlv(body) {
+        body = rest;
+    }
+    if !v2 {
+        return body.is_empty().then_some((seed, None));
+    }
+    let bits = match tlv(body)? {
+        (0x81, bits, []) => bits,
+        (0xa1, inner, []) => match tlv(inner)? {
+            (0x03, bits, []) => bits,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let [0, public @ ..] = bits else { return None };
+    Some((seed, Some(public)))
 }
 
 /// This process's long-term key.
@@ -69,17 +118,16 @@ impl Identity {
 
     /// An identity from a PKCS#8 (v1 or v2) Ed25519 private key.
     pub fn from_pkcs8(der: Vec<u8>) -> Result<Identity, Error> {
-        let bad = |e| Error::Msg(format!("not an Ed25519 PKCS#8 key ({e})"));
-        let (kp, der) = match Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der) {
-            Ok(kp) => (kp, der),
-            Err(e) => {
-                let Some((seed, public)) = ring_v2(&der) else { return Err(bad(e)) };
-                let kp = Ed25519KeyPair::from_seed_and_public_key(seed, public).map_err(bad)?;
-                // TLS parses the key again (rcgen, rustls), with the same
-                // parser that refused it: hand them the v1 form.
-                (kp, [&PKCS8_PREFIX[..], seed].concat())
-            }
-        };
+        let (seed, public) =
+            ed25519_pkcs8(&der).ok_or_else(|| Error::Msg("not an Ed25519 PKCS#8 key".into()))?;
+        let kp = match public {
+            Some(p) => Ed25519KeyPair::from_seed_and_public_key(seed, p),
+            None => Ed25519KeyPair::from_seed_unchecked(seed),
+        }
+        .map_err(|e| Error::Msg(format!("not an Ed25519 PKCS#8 key ({e})")))?;
+        // TLS parses the key again (rcgen, rustls) with aws-lc-rs, which
+        // refuses some layouts ring took: hand it the v1 form.
+        let der = [&PKCS8_PREFIX[..], seed].concat();
         let public = kp.public_key().as_ref().try_into().expect("Ed25519 public key is 32 bytes");
         Ok(Identity { pkcs8: der, public })
     }
@@ -181,16 +229,48 @@ mod tests {
         assert!(Identity::load_or_create(t.path()).is_err(), "directory loaded as key");
     }
 
-    // A ring v2 key whose public half isn't its seed's is refused, not
-    // trusted: the pin would otherwise name a key the TLS layer can't prove.
+    /// A PKCS#8 Ed25519 key for seed: version, then what follows the seed.
+    fn pkcs8(version: u8, seed: &[u8], after: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x02, 0x01, version, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+        body.extend_from_slice(seed);
+        body.extend_from_slice(after);
+        [&[0x30, body.len() as u8][..], &body].concat()
+    }
+
+    // Every layout ring loaded still loads, as the same key; what it
+    // refused, including trailing bytes, is still refused.
     #[test]
-    fn ring_v2_public_must_match_seed() {
+    fn pkcs8_layouts_ring_took() {
         let id = Identity::generate();
         let seed = &id.pkcs8()[PKCS8_PREFIX.len()..];
-        let v2 = |public: &[u8]| [&RING_V2_PREFIX[..], seed, &RING_V2_MIDDLE[..], public].concat();
-        assert_eq!(Identity::from_pkcs8(v2(&id.public())).unwrap().public(), id.public());
-        let other = Identity::generate().public();
-        assert!(Identity::from_pkcs8(v2(&other)).is_err(), "mismatched public key accepted");
+        let rfc = [&[0x81, 0x21, 0x00][..], &id.public()].concat();
+        let legacy = [&[0xa1, 0x23, 0x03, 0x21, 0x00][..], &id.public()].concat();
+        let attrs = [0xa0, 0x00];
+        for (name, der) in [
+            ("v1", pkcs8(0, seed, &[])),
+            ("v1 attributes", pkcs8(0, seed, &attrs)),
+            ("v2", pkcs8(1, seed, &rfc)),
+            ("v2 legacy [1]", pkcs8(1, seed, &legacy)),
+            ("v2 attributes", pkcs8(1, seed, &[&attrs[..], &rfc].concat())),
+            ("v2 legacy [1] attributes", pkcs8(1, seed, &[&attrs[..], &legacy].concat())),
+        ] {
+            let got = Identity::from_pkcs8(der).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(got.public(), id.public(), "{name}");
+            assert_eq!(got.pkcs8(), id.pkcs8(), "{name}: not handed on as v1");
+        }
+        let other = [&[0x81, 0x21, 0x00][..], &Identity::generate().public()].concat();
+        for (name, der) in [
+            ("trailing byte", [id.pkcs8(), &[0]].concat()),
+            ("two keys", [id.pkcs8(), id.pkcs8()].concat()),
+            ("v2 trailing byte", [&pkcs8(1, seed, &rfc)[..], &[0]].concat()),
+            ("v2 without public key", pkcs8(1, seed, &[])),
+            ("v1 with public key", pkcs8(0, seed, &rfc)),
+            ("v2 public key not the seed's", pkcs8(1, seed, &other)),
+            ("version 2", pkcs8(2, seed, &rfc)),
+            ("short seed", pkcs8(0, &seed[..31], &[])),
+        ] {
+            assert!(Identity::from_pkcs8(der).is_err(), "{name} accepted");
+        }
     }
 
     #[test]
