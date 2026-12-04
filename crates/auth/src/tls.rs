@@ -18,7 +18,7 @@ use crate::keys::{Identity, PublicKey};
 use crate::Error;
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// Wraps id in a throwaway self-signed certificate. Peers pin the raw key,
@@ -28,7 +28,7 @@ fn certificate(id: &Identity) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'s
     let kp = KeyPair::try_from(&key).expect("auth: identity is a valid Ed25519 key");
     let mut params = CertificateParams::default();
     let mut serial = [0u8; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut serial).expect("system random");
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut serial).expect("system random");
     serial[0] &= 0x7f; // 127 bits: positive whatever the draw.
     params.serial_number = Some(SerialNumber::from_slice(&serial));
     params.distinguished_name = DistinguishedName::new();
@@ -53,7 +53,7 @@ pub fn server_config(id: &Identity, d: &Devices) -> ServerConfig {
     let verifier = Arc::new(DeviceVerifier { devices: d.clone(), provider: provider.clone() });
     let mut c = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring supports TLS 1.3")
+        .expect("aws-lc-rs supports TLS 1.3")
         .with_client_cert_verifier(verifier)
         .with_single_cert(certs, key)
         .expect("auth: identity certificate");
@@ -70,7 +70,7 @@ pub fn client_config(id: &Identity, server_key: PublicKey) -> ClientConfig {
     // Chain verification is replaced by the pin.
     let mut c = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring supports TLS 1.3")
+        .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinVerifier { pin: server_key, provider }))
         .with_client_auth_cert(certs, key)
@@ -207,7 +207,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     use rustls::client::Resumption;
-    use rustls::{ClientConnection, HandshakeKind, ServerConnection, StreamOwned};
+    use rustls::{ClientConnection, HandshakeKind, NamedGroup, ServerConnection, StreamOwned};
 
     use super::*;
     use crate::devices::Device;
@@ -365,6 +365,53 @@ pub(crate) mod tests {
         assert_eq!(again.handshake_kind(), Some(HandshakeKind::Full), "server resumed a session");
         d.remove("phone").unwrap();
         assert!(connect().is_err(), "revoked device got back in");
+    }
+
+    fn enrolled() -> (Identity, Identity, ServerConfig, TempDir) {
+        let (server, device) = (Identity::generate(), Identity::generate());
+        let t = TempDir::new();
+        let d = Devices::new(t.path().join("devices"));
+        d.add(Device { name: "phone".into(), key: encode_key(&device.public()) }).unwrap();
+        let srv = server_config(&server, &d);
+        (server, device, srv, t)
+    }
+
+    fn kx(cli: &ClientConfig, srv: &ServerConfig) -> (NamedGroup, Option<HandshakeKind>) {
+        let (a, b) = tcp_pair();
+        let srv = Arc::new(srv.clone());
+        let t = std::thread::spawn(move || serve(srv, a));
+        let conn = dial(Arc::new(cli.clone()), b).unwrap();
+        t.join().unwrap().0.unwrap();
+        (conn.negotiated_key_exchange_group().unwrap().name(), conn.handshake_kind())
+    }
+
+    // A recorded session must not be decryptable later by a quantum
+    // adversary, so the key exchange is hybrid with ML-KEM, and offered
+    // first so it costs no HelloRetryRequest.
+    #[test]
+    fn key_exchange_is_post_quantum() {
+        let (server, device, srv, _t) = enrolled();
+        let (group, kind) = kx(&client_config(&device, server.public()), &srv);
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(kind, Some(HandshakeKind::Full));
+    }
+
+    // A peer on a build without ML-KEM still connects, over X25519.
+    #[test]
+    fn key_exchange_falls_back_to_x25519() {
+        let (server, device, srv, _t) = enrolled();
+        let mut classic = (*provider()).clone();
+        classic.kx_groups.retain(|g| g.name() == NamedGroup::X25519);
+        let classic = Arc::new(classic);
+        let (certs, key) = certificate(&device);
+        let cli = ClientConfig::builder_with_provider(classic.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(PinVerifier { pin: server.public(), provider: classic }))
+            .with_client_auth_cert(certs, key)
+            .unwrap();
+        assert_eq!(kx(&cli, &srv).0, NamedGroup::X25519);
     }
 
     #[test]

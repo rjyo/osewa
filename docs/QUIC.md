@@ -3,8 +3,8 @@
 The wire contract stays [PROTOCOL.md](PROTOCOL.md): the same frames,
 sessions, resume, flow control and auth. This note is the second
 **carrier** for those frames, QUIC beside the TLS WebSocket, and how
-`osewa_carrier::quic` implements it (quinn 0.11, rustls with ring as in
-osewa-auth).
+`osewa_carrier::quic` implements it (quinn 0.11, rustls with aws-lc-rs as
+in osewa-auth).
 
 In short: the server serves QUIC on UDP beside TCP (`--no-quic` to turn it
 off) and advertises it in WELCOME; a client that knows a host's QUIC port

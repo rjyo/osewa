@@ -75,7 +75,7 @@ fn create_temp(dir: &Path, prefix: &str) -> Result<(std::fs::File, TempPath), Er
     use std::os::unix::fs::OpenOptionsExt;
     loop {
         let mut b = [0u8; 8];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("system random");
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut b).expect("system random");
         let p = dir.join(format!("{prefix}{}", u64::from_le_bytes(b)));
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p) {
             Ok(f) => return Ok((f, TempPath(p))),

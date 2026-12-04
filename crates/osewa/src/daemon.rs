@@ -258,10 +258,10 @@ pub(crate) fn our_server_at(addr: &str) -> bool {
     }
     let Ok(id) = osewa_auth::Identity::load_or_create(&osewa_auth::identity_path()) else { return false };
     let seen = Arc::new(std::sync::Mutex::new(None));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let cfg = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("ring supports TLS 1.3")
+        .expect("aws-lc-rs supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Seen { seen: seen.clone(), provider }))
         .with_no_client_auth();

@@ -10,7 +10,7 @@
 use std::process::Stdio;
 use std::sync::Arc;
 
-use ring::digest;
+use aws_lc_rs::digest;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::Error;

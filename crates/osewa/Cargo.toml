@@ -26,9 +26,9 @@ rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "net", "time", "signal", "macros", "io-util", "sync"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 # SHA-256 of the build update copies, as install's.
-ring = "0.17"
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 
 [dev-dependencies]
 osewa-carrier.workspace = true

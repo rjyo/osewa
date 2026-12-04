@@ -7,7 +7,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use ring::digest;
+use aws_lc_rs::digest;
 
 use crate::Error;
 

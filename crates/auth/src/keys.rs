@@ -5,7 +5,7 @@ use std::path::Path;
 
 use base64::engine::{general_purpose, GeneralPurpose};
 use base64::Engine;
-use ring::signature::{Ed25519KeyPair, KeyPair};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use rustls::pki_types::pem::{PemObject, SectionKind};
 
 use crate::{create_temp, dir_of, io_at, Error};
@@ -63,7 +63,7 @@ impl Identity {
     /// A fresh random identity, not saved anywhere.
     pub fn generate() -> Identity {
         let mut seed = [0u8; 32];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed).expect("system random");
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed).expect("system random");
         let mut der = PKCS8_PREFIX.to_vec();
         der.extend_from_slice(&seed);
         Identity::from_pkcs8(der).expect("generated key parses")

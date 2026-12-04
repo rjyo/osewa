@@ -94,7 +94,7 @@ impl Env {
         }
         let (os_name, arch_name) = install::platform(f[0], f[1]).map_err(|e| format!("update {name}: {e}"))?;
         let bin = login::local_binaries(os_name, arch_name)?;
-        let want = hex::encode(ring::digest::digest(&ring::digest::SHA256, &bin));
+        let want = hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bin));
         // The same checks as install's: written aside, checked, then moved
         // over the old build, so a server starting meanwhile never runs
         // half of one.

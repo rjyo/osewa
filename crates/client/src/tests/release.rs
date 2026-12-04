@@ -41,7 +41,7 @@ fn gzip(b: &[u8]) -> Vec<u8> {
 }
 
 fn sha(b: &[u8]) -> String {
-    ring::digest::digest(&ring::digest::SHA256, b).as_ref().iter().map(|x| format!("{x:02x}")).collect()
+    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b).as_ref().iter().map(|x| format!("{x:02x}")).collect()
 }
 
 const DIR: &str = "https://github.com/rjyo/osewa/releases/download/v0.1.3";

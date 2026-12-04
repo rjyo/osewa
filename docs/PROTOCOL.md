@@ -626,6 +626,12 @@ their Ed25519 keys. The server accepts a client only if its key is in
 `devices`; the client accepts the server only if its key matches the one from
 enrollment. The WebSocket path is `/osewa`, subprotocol `osewa.v0`.
 
+The key exchange is the hybrid X25519MLKEM768, offered first so a
+handshake between two current peers needs no retry: a session recorded
+today can't be decrypted later with a quantum computer. A peer without it
+falls back to X25519. Authentication stays Ed25519, which only an attacker
+with a quantum computer at handshake time could forge.
+
 The server compresses what it sends with WebSocket permessage-deflate,
 keeping the compression context across messages (snapshots and text output
 shrink about 6-8x). Clients send uncompressed: their frames carry

@@ -13,8 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
 libc.workspace = true
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
-rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 time = "0.3"
