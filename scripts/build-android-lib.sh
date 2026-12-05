@@ -82,6 +82,13 @@ build_abi() {
 	mkdir -p "$out"
 	# -u keeps each export's archive member; the version script hides the
 	# rest; 16 KB pages, as Android 15+ devices require.
+	# aws-lc's optional hooks are weak imports, and the app's other libraries
+	# may define them: React Native's libjsi.so exports `sdallocx` as a data
+	# symbol, so OPENSSL_free jumped into libjsi's .bss (SIGSEGV on the first
+	# key load). Pin them to null here; the version script keeps them local.
+	local hooks=(sdallocx OPENSSL_memory_alloc OPENSSL_memory_free OPENSSL_memory_get_size OPENSSL_memory_realloc)
+	local pins=()
+	for sym in "${hooks[@]}"; do pins+=("-Wl,--defsym=$sym=0"); done
 	local undefs=()
 	while read -r sym; do undefs+=("-Wl,-u,$sym"); done <"$work/exports.txt"
 	"$cc" -shared -o "$out/libosewa.so" \
@@ -91,12 +98,21 @@ build_abi() {
 		-Wl,--build-id=sha1 \
 		-Wl,-z,max-page-size=16384 \
 		-Wl,-z,noexecstack \
+		"${pins[@]}" \
 		"${undefs[@]}" \
 		"target/$rust_target/release/libosewa_ffi.a" -llog -ldl -lm
 
 	# Exactly the header's functions, or the private libghostty leaks.
 	if ! diff <("$toolchain/bin/llvm-nm" -D --defined-only "$out/libosewa.so" | awk '{print $3}' | sed 's/@.*//' | sort -u) "$work/exports.txt"; then
 		echo "$out/libosewa.so exports more or less than osewa.h declares" >&2
+		exit 1
+	fi
+	# Weak imports only from libc (bionic), where the real definition lives;
+	# anything else could bind to whatever another library in the app exports.
+	local weak
+	weak=$("$toolchain/bin/llvm-nm" -D --undefined-only "$out/libosewa.so" | awk '($1 == "w" || $1 == "v") && $2 !~ /@LIBC$/ && $2 != "getrandom" {print $2}')
+	if [ -n "$weak" ]; then
+		echo "$out/libosewa.so imports weak symbols another library could satisfy: $weak" >&2
 		exit 1
 	fi
 	cp "$header" "$root/target/android/osewa.h"
