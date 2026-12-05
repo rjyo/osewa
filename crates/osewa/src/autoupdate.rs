@@ -222,10 +222,22 @@ fn installed_version(path: &Path) -> Option<String> {
     v.get("osewa")?.as_str().map(str::to_string)
 }
 
-/// Puts bin, osewa `version`, at path: written beside it, run once to see
-/// that it is that version and runs here, then renamed over it, so nothing
-/// ever runs half of one.
+/// Puts bin, osewa `version`, at path: run once to see that it is that
+/// version and runs here before it replaces anything (replace_executable).
 pub(crate) fn install(path: &Path, bin: &[u8], version: &str) -> Result<()> {
+    replace_executable(path, bin, |tmp| match installed_version(tmp) {
+        Some(v) if v == version => Ok(()),
+        got => Err(format!("the downloaded osewa reports {got:?}, not {version}").into()),
+    })
+}
+
+/// Puts bin at path as a new file: written beside it, made 0755, synced,
+/// checked, then renamed over it, so nothing ever runs half of one. A new
+/// inode, never the old file rewritten: macOS keeps a binary's code
+/// signature with its vnode, and launchd refuses to spawn one whose bytes
+/// changed under it (OS_REASON_CODESIGNING), leaving the server down.
+pub(crate) fn replace_executable(path: &Path, bin: &[u8], check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let dir = path.parent().ok_or("no directory to install into")?;
     let tmp = dir.join(format!(".osewa.update.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
@@ -233,22 +245,36 @@ pub(crate) fn install(path: &Path, bin: &[u8], version: &str) -> Result<()> {
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(0o755)
+            .mode(0o700)
             .open(&tmp)
             .map_err(|e| format!("can't write to {}: {e}", dir.display()))?;
         f.write_all(bin)?;
+        // Set, not created with: the umask would narrow it.
+        f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        // On disk before the rename makes it the binary: a crash between
+        // the two must not leave an empty osewa.
+        f.sync_all()?;
         drop(f);
-        match installed_version(&tmp) {
-            Some(v) if v == version => {}
-            got => return Err(format!("the downloaded osewa reports {got:?}, not {version}").into()),
-        }
+        check(&tmp)?;
         std::fs::rename(&tmp, path).map_err(|e| format!("replacing {}: {e}", path.display()))?;
+        // And the rename itself. Some filesystems can't sync a directory:
+        // the binary is in place either way.
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
         Ok(())
     })();
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// Writes the binary at path again as a new file, the same bytes and a new
+/// inode: what gets launchd to spawn a binary it refused.
+pub(crate) fn refresh_executable(path: &Path) -> Result<()> {
+    let bin = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    replace_executable(path, &bin, |_| Ok(()))
 }
 
 /// Downloads and installs latest over this program, unless that is what

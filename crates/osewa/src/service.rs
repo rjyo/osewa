@@ -14,8 +14,8 @@ use crate::vtfilter::printable_lines;
 const UNIT_NAME: &str = "osewa.service";
 const LAUNCH_LABEL: &str = "dev.osewa.server";
 
-/// Runs a service manager command.
-pub(crate) type RunFn = Box<dyn FnMut(&str, &[&str]) -> Result<(), String>>;
+/// Runs a service manager command; its stdout.
+pub(crate) type RunFn = Box<dyn FnMut(&str, &[&str]) -> Result<String, String>>;
 
 pub(crate) struct Service {
     /// "linux", "darwin", or another OS name as the release binaries use.
@@ -25,9 +25,15 @@ pub(crate) struct Service {
     pub exe: PathBuf,
     pub stdout: Out,
     pub run: RunFn,
+    /// How long a restarted server has to come back.
+    pub wait: Duration,
+    /// How long its pid must then stay the same: a server that fails at
+    /// once (can't bind its port) is gone by then. Not readiness: the
+    /// service's listen address is in its config, not here.
+    pub settle: Duration,
 }
 
-fn run_quiet(name: &str, args: &[&str]) -> Result<(), String> {
+fn run_quiet(name: &str, args: &[&str]) -> Result<String, String> {
     match Command::new(name).args(args).output() {
         Err(e) => Err(format!("{name} {}: {e}", args.join(" "))),
         Ok(o) if !o.status.success() => {
@@ -35,7 +41,7 @@ fn run_quiet(name: &str, args: &[&str]) -> Result<(), String> {
             out.extend_from_slice(&o.stderr);
             Err(format!("{name} {}: {}: {}", args.join(" "), exit_status(o.status), String::from_utf8_lossy(&out).trim()))
         }
-        Ok(_) => Ok(()),
+        Ok(o) => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
     }
 }
 
@@ -55,7 +61,16 @@ impl Service {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
         let os_name = osewa_client::login::local_platform().0.to_string();
-        Ok(Service { os_name, home, exe, stdout, run: Box::new(run_quiet) })
+        Ok(Service {
+            os_name,
+            home,
+            exe,
+            stdout,
+            run: Box::new(run_quiet),
+            // Past the old server's shutdown too: kickstart -k waits for it.
+            wait: DAEMON_WAIT,
+            settle: Duration::from_millis(500),
+        })
     }
 
     fn say(&self, s: &str) {
@@ -165,7 +180,7 @@ impl Service {
         for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
             let _ = (self.run)("launchctl", &["bootout", &format!("{domain}/{LAUNCH_LABEL}")]);
             match (self.run)("launchctl", &["bootstrap", &domain, &p]) {
-                Ok(()) => {
+                Ok(_) => {
                     self.say(&format!("osewa service: installed launchd agent {p} (loaded in {domain}, started)"));
                     return Ok(());
                 }
@@ -198,22 +213,36 @@ impl Service {
     /// Restarts the server with the binary now installed: the service in
     /// place (launchd's kickstart, systemd's restart), which keeps it loaded
     /// whatever becomes of this process, else a daemon (with default
-    /// flags). Sessions live in their holders and survive.
+    /// flags). Sessions live in their holders and survive. Succeeds only
+    /// once the service manager runs a new server: one that took the
+    /// restart may still fail to start it.
     pub fn restart(&mut self) -> Result<(), String> {
         match self.os_name.as_str() {
             "darwin" => {
                 let uid = unsafe { libc::getuid() };
                 for domain in [format!("gui/{uid}"), format!("user/{uid}")] {
-                    if (self.run)("launchctl", &["kickstart", "-k", &format!("{domain}/{LAUNCH_LABEL}")]).is_ok() {
-                        self.say(&format!("osewa service: restarted {domain}/{LAUNCH_LABEL}"));
-                        return Ok(());
-                    }
+                    let target = format!("{domain}/{LAUNCH_LABEL}");
+                    // Only a domain without the job is another's to try: a
+                    // loaded job whose restart failed is this one to recover.
+                    let Ok(info) = (self.run)("launchctl", &["print", &target]) else { continue };
+                    let before = field(&info, "pid").and_then(|p| p.parse().ok());
+                    let kicked = (self.run)("launchctl", &["kickstart", "-k", &target]);
+                    return self.check_launchd(&target, before, kicked.err());
                 }
             }
             "linux" => {
+                let before = self.service_pid(UNIT_NAME);
                 if (self.run)("systemctl", &["--user", "restart", UNIT_NAME]).is_ok() {
-                    self.say(&format!("osewa service: restarted {UNIT_NAME}"));
-                    return Ok(());
+                    return match self.wait_up(UNIT_NAME, before) {
+                        Some(pid) => {
+                            self.say(&format!("osewa service: restarted {UNIT_NAME} (pid {pid})"));
+                            Ok(())
+                        }
+                        None => Err(format!(
+                            "{UNIT_NAME} isn't running {:?} after a restart; see systemctl --user status {UNIT_NAME} and journalctl --user -u {UNIT_NAME}",
+                            self.wait
+                        )),
+                    };
                 }
             }
             _ => {}
@@ -227,6 +256,87 @@ impl Service {
             return Err(format!("the server didn't start again; see {}", log_path().display()));
         }
         Ok(())
+    }
+
+    /// After a kickstart: the new server, else, once, the job's binary as a
+    /// new file and another kickstart. launchd can refuse to spawn a binary
+    /// whose code signature it holds for the old bytes
+    /// (OS_REASON_CODESIGNING, "spawn failed"), and a new inode is what it
+    /// takes; the server would otherwise stay down until someone noticed.
+    fn check_launchd(&mut self, target: &str, before: Option<i32>, kick_err: Option<String>) -> Result<(), String> {
+        if let Some(pid) = self.wait_up(target, before) {
+            self.say(&format!("osewa service: restarted {target} (pid {pid})"));
+            return Ok(());
+        }
+        let info = (self.run)("launchctl", &["print", target]).unwrap_or_default();
+        // Back on its own since the wait ran out (launchd's throttled
+        // respawn): nothing to repair.
+        if let Some(pid) = field(&info, "pid").and_then(|p| p.parse().ok()).filter(|&p: &i32| p > 0 && Some(p) != before) {
+            self.say(&format!("osewa service: restarted {target} (pid {pid})"));
+            return Ok(());
+        }
+        let mut state = launchd_state(&info);
+        if let Some(e) = kick_err {
+            state = format!("{e}; {state}");
+        }
+        // What launchd runs, which needn't be this osewa; never a guess.
+        let Some(program) = field(&info, "program").map(PathBuf::from) else {
+            return Err(format!(
+                "{target} isn't running after a restart ({state}), and launchctl print names no program to repair; see {}",
+                log_path().display()
+            ));
+        };
+        self.say(&format!(
+            "osewa service: {target} isn't running after a restart ({state}); writing {} again as a new file and restarting it again",
+            program.display()
+        ));
+        crate::autoupdate::refresh_executable(&program).map_err(|e| format!("rewriting {}: {e}", program.display()))?;
+        let kicked = (self.run)("launchctl", &["kickstart", "-k", target]);
+        if let Some(pid) = self.wait_up(target, before) {
+            self.say(&format!("osewa service: restarted {target} (pid {pid})"));
+            return Ok(());
+        }
+        let info = (self.run)("launchctl", &["print", target]).unwrap_or_default();
+        let mut state = launchd_state(&info);
+        if let Err(e) = kicked {
+            state = format!("{e}; {state}");
+        }
+        Err(format!(
+            "{target} isn't running after two restarts ({state}); see {} and launchctl print {target}",
+            log_path().display()
+        ))
+    }
+
+    /// The pid the service manager has for the job, if it runs one. Asked
+    /// of the manager, not the server's lock: the lock lives where this
+    /// shell's environment says, which needn't be where the service's
+    /// does, and probing it can make a starting server think another holds
+    /// it.
+    fn service_pid(&mut self, target: &str) -> Option<i32> {
+        let out = match self.os_name.as_str() {
+            "darwin" => field(&(self.run)("launchctl", &["print", target]).ok()?, "pid")?.to_string(),
+            _ => (self.run)("systemctl", &["--user", "show", "-p", "MainPID", "--value", target]).ok()?,
+        };
+        out.trim().parse().ok().filter(|&p| p > 0)
+    }
+
+    /// A pid other than before, once the manager runs one that stays up
+    /// for settle, within wait. Not before: a restart that never killed the
+    /// old server restarted nothing.
+    fn wait_up(&mut self, target: &str, before: Option<i32>) -> Option<i32> {
+        let deadline = Instant::now() + self.wait;
+        loop {
+            if let Some(pid) = self.service_pid(target).filter(|&p| Some(p) != before) {
+                std::thread::sleep(self.settle);
+                if self.service_pid(target) == Some(pid) {
+                    return Some(pid);
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     /// Restarts from a process of its own session after this one returns:
@@ -321,6 +431,26 @@ fn write_private(path: &Path, content: &str) -> Result<(), String> {
         .open(path)
         .map_err(|e| e.to_string())?;
     f.write_all(content.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// A top-level `key = value` of launchctl print, indented one tab: nested
+/// sections (two or more) repeat keys such as state and pid.
+fn field<'a>(info: &'a str, key: &str) -> Option<&'a str> {
+    info.lines().find_map(|l| {
+        let l = l.strip_prefix('\t').filter(|l| !l.starts_with(char::is_whitespace))?;
+        l.strip_prefix(key)?.trim_start().strip_prefix('=').map(str::trim)
+    })
+}
+
+/// What launchctl print says of a job's state and last exit.
+fn launchd_state(info: &str) -> String {
+    let lines: Vec<&str> =
+        info.lines().map(str::trim).filter(|l| l.starts_with("job state") || l.starts_with("last exit")).collect();
+    if lines.is_empty() {
+        "launchd doesn't say why".into()
+    } else {
+        lines.join(", ")
+    }
 }
 
 fn xml_escape(s: &str) -> String {

@@ -12,8 +12,10 @@ fn free_port() -> String {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string()
 }
 
-/// A Service with a fake service manager that records what it ran.
+/// A Service with a fake service manager that records what it ran, and
+/// runs the server as a new pid after each restart.
 fn service(os_name: &str, home: &Path, exe: &str, out: Buf, ran: Arc<Mutex<Vec<String>>>, fail: fn(&[&str]) -> Option<String>) -> Service {
+    let mut pid = 100;
     Service {
         os_name: os_name.into(),
         home: home.into(),
@@ -21,11 +23,21 @@ fn service(os_name: &str, home: &Path, exe: &str, out: Buf, ran: Arc<Mutex<Vec<S
         stdout: Out::new(out),
         run: Box::new(move |name, a| {
             ran.lock().unwrap().push(format!("{name} {}", a.join(" ")));
-            match fail(a) {
-                Some(e) => Err(e),
-                None => Ok(()),
+            if let Some(e) = fail(a) {
+                return Err(e);
             }
+            Ok(match a {
+                ["kickstart", ..] | ["--user", "restart", ..] => {
+                    pid += 1;
+                    String::new()
+                }
+                ["print", _] => format!("\tprogram = /nowhere/osewa\n\tpid = {pid}\n"),
+                ["--user", "show", "-p", "MainPID", ..] => format!("{pid}\n"),
+                _ => String::new(),
+            })
         }),
+        wait: Duration::from_millis(200),
+        settle: Duration::from_millis(1),
     }
 }
 
@@ -332,7 +344,7 @@ fn service_restart() {
     g.host_dirs(&mut keep);
     let uid = unsafe { libc::getuid() };
     fn no_gui(a: &[&str]) -> Option<String> {
-        (a.len() > 2 && a[2].contains("gui/")).then(|| "no GUI session over ssh".into())
+        a.iter().any(|x| x.contains("gui/")).then(|| "no GUI session over ssh".into())
     }
     for (os_name, want) in [
         ("darwin", format!("launchctl kickstart -k user/{uid}/dev.osewa.server")),
@@ -343,13 +355,146 @@ fn service_restart() {
         let mut sv = service(os_name, home.path(), "", Buf::default(), ran.clone(), no_gui);
         sv.restart().unwrap();
         let r = ran.lock().unwrap();
-        assert_eq!(r.last().unwrap(), &want, "{os_name}: ran {r:?}");
+        let restarts: Vec<_> = r.iter().filter(|c| c.contains("kickstart") || c.contains(" restart ")).collect();
+        assert_eq!(restarts.last().unwrap(), &&want, "{os_name}: ran {r:?}");
         assert!(!r.join(";").contains("bootout"), "{os_name}: restart unloaded the service: {r:?}");
     }
     let home = TempDir::new();
     let mut sv = service("linux", home.path(), "", Buf::default(), Arc::default(), |_| Some("no systemd".into()));
     let err = sv.restart().unwrap_err();
     assert!(err.contains("no service and no server"), "{err}");
+}
+
+/// A launchd that kickstarts (with or without an error) yet doesn't spawn
+/// the server (OS_REASON_CODESIGNING after an update) until the job's
+/// binary is a new inode: restart writes that binary again, kickstarts
+/// again, and says when that didn't bring it back either.
+#[test]
+fn service_restart_verifies_launchd() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (mut keep, mut g) = (Vec::new(), EnvGuard::new());
+    g.host_dirs(&mut keep);
+    let uid = unsafe { libc::getuid() };
+    let target = format!("gui/{uid}/dev.osewa.server");
+
+    // fresh: whether a new inode gets it spawned; kick_fails: whether
+    // kickstart reports the failed spawn itself.
+    for (fresh, kick_fails) in [(true, false), (true, true), (false, false)] {
+        let dir = TempDir::new();
+        let exe = dir.path().join("osewa");
+        std::fs::write(&exe, b"the new build").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ino = std::fs::metadata(&exe).unwrap().ino();
+        let (ran, out) = (Arc::new(Mutex::new(Vec::new())), Buf::default());
+        // This osewa isn't the one the job runs: that one is rewritten.
+        let mut sv = service("darwin", dir.path(), "/elsewhere/osewa", out.clone(), ran.clone(), never);
+        let (r2, job) = (ran.clone(), exe.clone());
+        let mut pid = Some(7);
+        sv.run = Box::new(move |name, a| {
+            r2.lock().unwrap().push(format!("{name} {}", a.join(" ")));
+            match a[0] {
+                "kickstart" => {
+                    let moved = std::fs::metadata(&job).unwrap().ino() != ino;
+                    pid = (fresh && moved).then_some(8);
+                    if pid.is_none() && kick_fails {
+                        return Err("launchctl kickstart: exit status 5: spawn failed".into());
+                    }
+                    Ok(String::new())
+                }
+                // Nested sections repeat keys, before the top-level ones.
+                "print" => Ok(match pid {
+                    Some(p) => format!(
+                        "\tendpoints = {{\n\t\tpid = 3\n\t\tprogram = /decoy\n\t}}\n\tstate = running\n\tprogram = {}\n\tpid = {p}\n",
+                        job.display()
+                    ),
+                    None => format!(
+                        "\tendpoints = {{\n\t\tpid = 3\n\t\tprogram = /decoy\n\t}}\n\tprogram = {}\n\tjob state = spawn failed\n\tlast exit reason = OS_REASON_CODESIGNING\n",
+                        job.display()
+                    ),
+                }),
+                _ => Ok(String::new()),
+            }
+        });
+        let r = sv.restart();
+        let kicks = ran.lock().unwrap().iter().filter(|r| r.contains("kickstart")).count();
+        assert_eq!(kicks, 2, "fresh={fresh}: {:?}", ran.lock().unwrap());
+        let m = std::fs::metadata(&exe).unwrap();
+        assert_ne!(m.ino(), ino, "fresh={fresh}: not written as a new file");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"the new build");
+        assert_eq!(m.permissions().mode() & 0o777, 0o755);
+        let said = out.string();
+        assert!(said.contains("spawn failed") && said.contains("OS_REASON_CODESIGNING"), "fresh={fresh}: {said}");
+        assert_eq!(said.contains("exit status 5"), kick_fails, "fresh={fresh}: {said}");
+        if fresh {
+            r.unwrap();
+            assert!(said.contains(&format!("restarted {target} (pid 8)")), "{said}");
+        } else {
+            let e = r.unwrap_err();
+            assert!(e.contains(&target) && e.contains("isn't running") && e.contains("spawn failed"), "{e}");
+        }
+    }
+
+    // One that comes back at once isn't touched.
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let mut sv = service("darwin", Path::new("/"), "/nowhere/osewa", Buf::default(), ran.clone(), never);
+    sv.restart().unwrap();
+    assert_eq!(ran.lock().unwrap().iter().filter(|r| r.contains("kickstart")).count(), 1);
+}
+
+/// With no program to repair, recovery rewrites nothing and says so; a
+/// job back by the time the wait ran out isn't kicked again.
+#[test]
+fn service_restart_launchd_edges() {
+    let (mut keep, mut g) = (Vec::new(), EnvGuard::new());
+    g.host_dirs(&mut keep);
+    for late in [false, true] {
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let mut sv = service("darwin", Path::new("/"), "/must/not/touch", Buf::default(), ran.clone(), never);
+        let (r2, mut prints) = (ran.clone(), 0);
+        sv.run = Box::new(move |name, a| {
+            r2.lock().unwrap().push(format!("{name} {}", a.join(" ")));
+            if a[0] != "print" {
+                return Ok(String::new());
+            }
+            prints += 1;
+            // With no wait: the print before the kickstart, wait_up's one
+            // look, then the one after it gave up, where late is back.
+            Ok(match prints {
+                1 => "\tpid = 7\n".into(),
+                3 if late => "\tpid = 9\n".into(),
+                _ => "\tjob state = spawn failed\n".into(),
+            })
+        });
+        sv.wait = Duration::ZERO;
+        let r = sv.restart();
+        let kicks = ran.lock().unwrap().iter().filter(|c| c.contains("kickstart")).count();
+        assert_eq!(kicks, 1, "late={late}: {:?}", ran.lock().unwrap());
+        if late {
+            r.unwrap();
+        } else {
+            let e = r.unwrap_err();
+            assert!(e.contains("names no program"), "{e}");
+        }
+    }
+}
+
+/// systemd taking the restart isn't enough either: the old pid, none, or
+/// one that doesn't stay up (a server that can't bind) is a failure.
+#[test]
+fn service_restart_verifies_systemd() {
+    let (mut keep, mut g) = (Vec::new(), EnvGuard::new());
+    g.host_dirs(&mut keep);
+    for shown in [|_: u32| "5", |_: u32| "0", |n: u32| if n.is_multiple_of(2) { "9" } else { "0" }] {
+        let home = TempDir::new();
+        let mut sv = service("linux", home.path(), "", Buf::default(), Arc::default(), never);
+        let mut n = 0;
+        sv.run = Box::new(move |_, a| {
+            n += 1;
+            Ok(if a[1] == "show" { shown(n).to_string() } else { String::new() })
+        });
+        let e = sv.restart().unwrap_err();
+        assert!(e.contains("osewa.service isn't running"), "{e}");
+    }
 }
 
 /// #11: the default port goes to the first server on a host; this user's
