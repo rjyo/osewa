@@ -53,6 +53,9 @@ build_slice() {
 		"target/$rust_target/release/libosewa_ffi.a" -liconv -lm
 	xcrun dsymutil "$fw/Osewa" -o "$work/$rust_target/Osewa.framework.dSYM" 2>/dev/null
 	xcrun strip -x "$fw/Osewa"
+	# ld 27106.1 can leave the string table 4 bytes off the 8 dyld needs;
+	# such a framework would not load on a device.
+	./scripts/macho-align-strtab.py "$fw/Osewa"
 	cp "$header" "$fw/Headers/osewa.h"
 	cat >"$fw/Modules/module.modulemap" <<-'EOF'
 		framework module Osewa {

@@ -1,4 +1,4 @@
-.PHONY: libghostty build check test cover clean ios-framework release release-publish
+.PHONY: libghostty build check test cover clean ffi ios-framework release release-publish
 
 CARGO ?= cargo
 
@@ -8,6 +8,10 @@ libghostty:
 build: libghostty
 	$(CARGO) build --release
 	mkdir -p bin && cp target/release/osewa bin/osewa
+
+# target/release/libosewa_ffi.dylib: the C API for macOS apps, checked to load.
+ffi: libghostty
+	./scripts/build-darwin-ffi.sh >/dev/null
 
 # target/Osewa.xcframework: the C API for iOS apps (macOS with Xcode).
 ios-framework:
