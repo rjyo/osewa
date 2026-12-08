@@ -394,6 +394,61 @@ fn live_terminal_reset_is_last() {
     assert!(got.ends_with(RESET_MODES), "output after the reset: {:?}", &got[got.len().saturating_sub(80)..]);
 }
 
+/// Modes a program in the session leaves set (vim's cursor and keypad keys,
+/// apt's scroll region, insert, no autowrap) are back to their defaults on
+/// the local terminal once attach ends, and putting them back leaves the
+/// cursor where leaving the alternate screen put it.
+#[test]
+fn live_detach_resets_session_modes() {
+    // (ANSI mode, number, name, its power-on value)
+    const MODES: &[(bool, u16, &str, bool)] = &[
+        (false, 1, "cursor keys (DECCKM)", false),
+        (false, 66, "keypad (DECNKM)", false),
+        (false, 7, "autowrap (DECAWM)", true),
+        (true, 4, "insert (IRM)", false),
+    ];
+    // What differs from power-on. Probing the scroll region moves the
+    // cursor, so it comes last.
+    fn changed(t: &mut osewa_ghostty::Terminal) -> Vec<&'static str> {
+        let mut c: Vec<&str> = MODES.iter().filter(|&&(ansi, n, _, on)| t.mode(n, ansi) != on).map(|m| m.2).collect();
+        t.write(b"\x1b[10;1H\n");
+        if t.cursor().1 == 9 {
+            c.push("scroll region (DECSTBM)");
+        }
+        c
+    }
+
+    let h = LiveHost::new();
+    let id = h.run_ok(&["new", "h", "--", "/bin/sh"]).trim().to_string();
+    let raw: crate::cli::RawFn = Arc::new(|| Ok(Some(Box::new(|| {}) as Box<dyn FnOnce() + Send>)));
+    let a = attach_with(&h, "", Some(raw), &["h", &id]);
+    // Lines first, so the cursor saved on entering the alternate screen is
+    // off the top row, where resetting the scroll region would put it.
+    a.stdin.write("echo a; echo b; echo c; printf '\\033[?1049h\\033[?1h\\033=\\033[1;10r\\033[4h\\033[?7l'; echo set-$((6*7))\r");
+    wait_for(&a.out, "set-42");
+    a.stdin.write("\r~.");
+    assert_eq!(a.code(), 0, "detach exit");
+
+    // The local terminal, fed what attach wrote: up to the reset, then all.
+    let got = a.out.0.lock().unwrap().clone();
+    assert!(got.ends_with(RESET_MODES.as_bytes()), "output does not end with the reset");
+    let (cols, rows) = crate::tty::term_size(1);
+    let local = |b: &[u8]| {
+        let mut t = osewa_ghostty::Terminal::new(cols as usize, rows as usize, Default::default()).unwrap();
+        t.write(b);
+        t
+    };
+    let alt = got.windows(8).rposition(|w| w == b"\x1b[?1049h").expect("the session's alternate screen never reached the terminal");
+    let saved = local(&got[..alt]).cursor().1;
+    assert!(saved > 0, "the cursor was on the top row when the alternate screen began");
+    let all: Vec<&str> = MODES.iter().map(|m| m.2).chain(["scroll region (DECSTBM)"]).collect();
+    assert_eq!(changed(&mut local(&got[..got.len() - RESET_MODES.len()])), all, "the session's modes before the reset");
+
+    let mut after = local(&got);
+    let cursor = after.cursor();
+    assert_eq!((cursor, changed(&mut after)), ((0, saved + 1), vec![]), "cursor and modes left after detach");
+}
+
 #[test]
 fn live_detach_while_reconnecting() {
     let h = LiveHost::new();

@@ -16,9 +16,11 @@ pub(crate) use osewa_vt::{split_utf8, ticker, Report};
 use osewa_vt::{viewer_notice, Attached, Ui};
 
 /// Undoes modes the remote program may have left on our terminal (alt
-/// screen, hidden cursor, mouse and focus reporting, bracketed paste, kitty
-/// keyboard), since the local terminal outlives the attach.
-pub(crate) const RESET_MODES: &str = "\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[<u\x1b[>4m\x1b[?2031l\x1b]22;\x1b\\\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\r\n";
+/// screen, cursor and keypad keys, scroll region, autowrap, insert, hidden
+/// cursor, mouse and focus reporting, bracketed paste, kitty keyboard),
+/// since the local terminal outlives the attach. Resetting the scroll
+/// region homes the cursor, so it sits between a cursor save and restore.
+pub(crate) const RESET_MODES: &str = "\x1b[0m\x1b[?1049l\x1b[?1l\x1b>\x1b7\x1b[r\x1b8\x1b[?7h\x1b[4l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1004l\x1b[?2004l\x1b[<u\x1b[>4m\x1b[?2031l\x1b]22;\x1b\\\x1b]104\x1b\\\x1b]110\x1b\\\x1b]111\x1b\\\x1b]112\x1b\\\r\n";
 
 /// Asks the local terminal for its appearance, for the programs that ask
 /// the holder: dark or light, now (DSR 996) and whenever that changes
