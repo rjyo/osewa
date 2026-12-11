@@ -213,6 +213,7 @@ pub struct Handle {
     backlog: Arc<Backlog>,
     cmds: mpsc::UnboundedSender<Cmd>,
     size: watch::Sender<Size>,
+    want_own: watch::Sender<bool>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     link: Link,
@@ -232,6 +233,7 @@ impl Handle {
         let (cmds, cmd_rx) = mpsc::unbounded_channel();
         let size = Size { cols: o.cols, rows: o.rows, width: o.width, height: o.height };
         let (size, size_rx) = watch::channel(size);
+        let (want_own, want_own_rx) = watch::channel(false);
         let (stop, stop_rx) = oneshot::channel();
         let live = Arc::new(Mutex::new(Live { id: o.session_id.clone(), ..Default::default() }));
         let mut cfg = o.cfg.clone();
@@ -259,14 +261,15 @@ impl Handle {
                 osewa_client::block_on(async move {
                     let mut cmd_rx = cmd_rx;
                     let mut size_rx = size_rx;
+                    let mut want_own_rx = want_own_rx;
                     tokio::select! {
                         _ = stop_rx => {}
-                        _ = w.run(&mut cmd_rx, &mut size_rx) => {}
+                        _ = w.run(&mut cmd_rx, &mut size_rx, &mut want_own_rx) => {}
                     }
                 })
             })
             .expect("osewa: session thread");
-        Handle { sink, backlog, cmds, size, stop: Some(stop), thread: Some(thread), link, own_link, pending, live }
+        Handle { sink, backlog, cmds, size, want_own, stop: Some(stop), thread: Some(thread), link, own_link, pending, live }
     }
 
     pub fn send(&self, b: &[u8]) -> Result<(), Refused> {
@@ -307,10 +310,12 @@ impl Handle {
     }
 
     pub fn pause(&self) {
+        self.want_own.send_replace(false);
         self.link.pause();
     }
 
     pub fn wake(&self) {
+        self.want_own.send_replace(true);
         self.link.wake();
     }
 
@@ -374,7 +379,7 @@ struct Worker {
 }
 
 impl Worker {
-    async fn run(&self, cmds: &mut mpsc::UnboundedReceiver<Cmd>, size: &mut watch::Receiver<Size>) {
+    async fn run(&self, cmds: &mut mpsc::UnboundedReceiver<Cmd>, size: &mut watch::Receiver<Size>, want_own: &mut watch::Receiver<bool>) {
         self.sink.state(CONNECTING, None);
         let rtt = Arc::new(Notify::new());
         let Some((s, a)) = self.attach(size, &rtt).await else { return };
@@ -393,6 +398,7 @@ impl Worker {
             _ = self.follow(&s, &rtt, &mut events) => {}
             _ = input(cmds, &s, &a, &self.backlog) => {}
             _ = resize(size, &s) => {}
+            _ = reown(want_own, &self.link, &s, &a) => {}
             _ = osewa_vt::ticker(a.clone(), std::future::pending::<()>()) => {}
         }
         self.finish(&s, &mut events);
@@ -628,12 +634,51 @@ async fn input(cmds: &mut mpsc::UnboundedReceiver<Cmd>, s: &Session, a: &Attache
 }
 
 /// Takes the session back when another client owns it.
-async fn own(s: &Session, a: &Attached) {
+async fn own(s: &Session, a: &Attached) -> bool {
     if s.owner() == a.id {
-        return;
+        return true;
     }
     if let Some(Ok(())) = osewa_client::timeout(REQUEST_TIMEOUT, s.own()).await {
         a.send_appearance().await;
+        return true;
+    }
+    false
+}
+
+/// Each wake requests one reclaim. A pause cancels the wait or in-flight
+/// request, and ownership changes after success cannot rearm it.
+async fn reown(want_own: &mut watch::Receiver<bool>, link: &Link, s: &Session, a: &Attached) {
+    let mut pending = false;
+    loop {
+        tokio::select! {
+            biased;
+            change = want_own.changed() => {
+                if change.is_err() { break }
+                pending = *want_own.borrow_and_update();
+            }
+            _ = reclaim(link, s, a), if pending => pending = false,
+        }
+    }
+    std::future::pending::<()>().await
+}
+
+async fn reclaim(link: &Link, s: &Session, a: &Attached) {
+    loop {
+        let (mut lw, mut sw) = (link.watch(), s.watch());
+        let state = link.state();
+        if state.up && !state.paused && s.connected() {
+            if own(s, a).await {
+                return;
+            }
+            // An unanswered claim may already have applied. Only a link
+            // change warrants another try, never a later owner's input.
+            lw.changed().await;
+        } else {
+            tokio::select! {
+                _ = lw.changed() => {}
+                _ = sw.changed() => {}
+            }
+        }
     }
 }
 

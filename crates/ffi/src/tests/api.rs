@@ -141,6 +141,65 @@ fn pause_and_wake() {
     unsafe { osewa_close(h) };
 }
 
+/// Returning from background via osewa_wake reclaims ownership when another
+/// client took the session meanwhile, restoring this client's PTY size without
+/// waiting for the user to type (rjyo/moshi#863).
+#[test]
+fn wake_reclaims_ownership_and_size() {
+    let host = Host::new();
+    let argv = serde_json::to_string(&[
+        "/bin/sh",
+        "-c",
+        "trap 'echo winch:$(stty size)' WINCH; echo init:$(stty size); while true; do sleep 1; done",
+    ])
+    .unwrap();
+
+    // Narrow client creates the session at 50x24.
+    let ra = Rec::new(50, 24);
+    let mut oa = host.open_opts();
+    oa.client_id = "phone-a";
+    oa.cols = 50;
+    oa.rows = 24;
+    oa.argv = Some(&argv);
+    let ha = open(&oa, &ra);
+    ra.wait_state(CONNECTED);
+    let id = ra.wait_event("session")["id"].as_str().unwrap().to_string();
+    ra.wait_screen("init:24 50");
+
+    // Narrow client goes to background; wide client attaches and takes ownership.
+    unsafe { osewa_pause(ha) };
+
+    let rb = Rec::new(120, 40);
+    let mut ob = host.open_opts();
+    ob.client_id = "phone-b";
+    ob.session_id = Some(id);
+    ob.cols = 120;
+    ob.rows = 40;
+    let hb = open(&ob, &rb);
+    rb.wait_state(CONNECTED);
+    rb.wait_screen("winch:40 120");
+
+    // Narrow client returns to foreground: wake reclaims ownership and resizes
+    // the PTY back to 50x24 without any keyboard input.
+    unsafe { osewa_wake(ha) };
+    ra.wait_screen("winch:24 50");
+
+    // Subsequent resizes from the returning client apply (it owns the session).
+    ra.term.lock().unwrap().resize(60, 26).unwrap();
+    unsafe { osewa_resize(ha, 60, 26, 0, 0) };
+    ra.wait_screen("winch:26 60");
+
+    // Input from the wide client takes ownership back. A later resize
+    // from it must still apply while the narrow client stays foreground.
+    send(hb, "x");
+    rb.term.lock().unwrap().resize(110, 38).unwrap();
+    unsafe { osewa_resize(hb, 110, 38, 0, 0) };
+    ra.wait_screen("winch:38 110");
+
+    unsafe { osewa_close(hb) };
+    unsafe { osewa_close(ha) };
+}
+
 /// redraw repaints everything for a new view: a fresh terminal fed only
 /// what came after it shows the screen. The repaint is one synchronized
 /// update, so the view shows it at once rather than scrolling through the
