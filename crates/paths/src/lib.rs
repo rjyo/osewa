@@ -49,10 +49,78 @@ pub fn port_path() -> PathBuf {
     config_dir().join("port")
 }
 
-/// The port this user's server listens on unless told otherwise: the one
-/// in [`port_path`], else [`DEFAULT_PORT`].
+/// Holds this user's server listen addresses (one per line), when they
+/// aren't the default wildcard on [`server_port`].
+pub fn listen_path() -> PathBuf {
+    config_dir().join("listen")
+}
+
+/// The listen addresses saved in [`listen_path`], ignoring blank lines and
+/// `#` comments; empty when no file is present or it lists none.
+pub fn listen_addrs() -> Vec<String> {
+    let Ok(s) = fs::read_to_string(listen_path()) else { return Vec::new() };
+    s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
+}
+
+/// Saves listen addresses to [`listen_path`] (one per line), creating the
+/// private config directory if needed.
+pub fn save_listen(addrs: &[String]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = config_dir();
+    ensure(&dir)?;
+    let path = listen_path();
+    let tmp = dir.join(format!(".listen.{}", std::process::id()));
+    let mut body = String::new();
+    for a in addrs {
+        let a = a.trim();
+        if !a.is_empty() {
+            body.push_str(a);
+            body.push('\n');
+        }
+    }
+    let r = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        fs::rename(&tmp, &path)
+    })();
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// The addresses this user's server listens on unless told otherwise: the
+/// ones in [`listen_path`], else `:<port>` using [`server_port`].
+pub fn server_listen() -> Vec<String> {
+    let addrs = listen_addrs();
+    if !addrs.is_empty() {
+        return addrs;
+    }
+    vec![format!(":{}", server_port())]
+}
+
+/// The port this user's server listens on unless told otherwise: the port of
+/// the first address in [`listen_path`], else [`port_path`], else
+/// [`DEFAULT_PORT`].
 pub fn server_port() -> u16 {
+    if let Some(p) = listen_addrs().first().and_then(|a| port_of(a)) {
+        return p;
+    }
     fs::read_to_string(port_path()).ok().and_then(|s| s.trim().parse().ok()).filter(|&p| p != 0).unwrap_or(DEFAULT_PORT)
+}
+
+fn port_of(addr: &str) -> Option<u16> {
+    let port = if let Some(r) = addr.strip_prefix('[') {
+        r.split_once("]:")?.1
+    } else {
+        let (h, p) = addr.rsplit_once(':')?;
+        if h.contains(':') {
+            return None;
+        }
+        p
+    };
+    port.parse().ok().filter(|&p| p != 0)
 }
 
 /// Creates dir with mode 0700 if it doesn't exist, then checks that it is a
@@ -132,6 +200,30 @@ mod tests {
             fs::write(port_path(), text).unwrap();
             assert_eq!(server_port(), want, "{text:?}");
         }
+        set("OSEWA_CONFIG_DIR", "");
+    }
+
+    #[test]
+    fn server_listen_from_file() {
+        let _g = ENV.lock().unwrap();
+        let d = tmp("listen");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        set("OSEWA_CONFIG_DIR", d.to_str().unwrap());
+        assert_eq!(listen_addrs(), Vec::<String>::new());
+        assert_eq!(server_listen(), vec![format!(":{DEFAULT_PORT}")]);
+
+        save_listen(&["127.0.0.1:7400".into(), "100.101.102.103:7400".into()]).unwrap();
+        assert_eq!(listen_addrs(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
+        assert_eq!(server_listen(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
+        assert_eq!(server_port(), 7400);
+
+        fs::write(listen_path(), "\n# loopback and tailscale\n  [::1]:7500 \n\n").unwrap();
+        assert_eq!(server_listen(), vec!["[::1]:7500"]);
+        assert_eq!(server_port(), 7500);
+
+        fs::write(listen_path(), "# empty\n\n").unwrap();
+        assert_eq!(server_listen(), vec![format!(":{DEFAULT_PORT}")]);
+        assert_eq!(server_port(), DEFAULT_PORT);
         set("OSEWA_CONFIG_DIR", "");
     }
 

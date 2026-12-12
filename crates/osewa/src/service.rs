@@ -92,7 +92,7 @@ impl Service {
     /// Writes the service for `osewa server <args>` and starts it.
     pub fn install(&mut self, args: &[String]) -> Result<(), String> {
         let mut fs = crate::cli::Flags::new(&[
-            ("listen", crate::cli::Kind::Str),
+            ("listen", crate::cli::Kind::Multi),
             ("name", crate::cli::Kind::Str),
             ("no-compress", crate::cli::Kind::Bool),
             ("no-forward", crate::cli::Kind::Bool),
@@ -103,6 +103,18 @@ impl Service {
         if fs.parse_once_all(args).is_err() {
             return Err(format!("bad server flags {}", quote_list(args)));
         }
+        let listens = fs.all("listen");
+        if listens.iter().any(|a| a.trim().is_empty()) {
+            return Err(format!("bad server flags {}", quote_list(args)));
+        }
+        if !matches!(self.os_name.as_str(), "linux" | "darwin") {
+            return Err(format!("no service manager support on {}; use `osewa server --daemon`", self.os_name));
+        }
+        // Persist explicit --listen addresses so a later `osewa login` or
+        // `osewa update` keeps them when it reinstalls or restarts the server.
+        if !listens.is_empty() {
+            osewa_paths::save_listen(&listens).map_err(|e| format!("saving {}: {e}", osewa_paths::listen_path().display()))?;
+        }
         // A server started with --daemon holds the port; the service takes
         // over.
         stop_daemon()?;
@@ -111,7 +123,7 @@ impl Service {
         match self.os_name.as_str() {
             "linux" => self.install_systemd(&argv),
             "darwin" => self.install_launchd(&argv),
-            os => Err(format!("no service manager support on {os}; use `osewa server --daemon`")),
+            _ => unreachable!(),
         }
     }
 

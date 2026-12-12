@@ -160,18 +160,25 @@ pub(crate) fn running_server() -> Option<i32> {
     Some(b.trim().parse().unwrap_or(0))
 }
 
-/// Where the server will listen, from its flags, made dialable on this
-/// machine.
-pub(crate) fn listen_addr(args: &[String]) -> String {
-    let mut addr = format!(":{}", osewa_paths::server_port());
+/// Where the server will listen, from its flags (else persisted config),
+/// each made dialable on this machine.
+pub(crate) fn listen_addrs(args: &[String]) -> Vec<String> {
+    let mut addrs = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if (a == "--listen" || a == "-listen") && i + 1 < args.len() {
-            addr = args[i + 1].clone();
+            addrs.push(args[i + 1].clone());
         } else if let Some(v) = a.strip_prefix("--listen=").or_else(|| a.strip_prefix("-listen=")) {
-            addr = v.into();
+            addrs.push(v.into());
         }
     }
-    let Some((host, port)) = split_host_port(&addr) else { return addr };
+    if addrs.is_empty() {
+        addrs = osewa_paths::server_listen();
+    }
+    addrs.into_iter().map(|a| dialable(&a)).collect()
+}
+
+fn dialable(addr: &str) -> String {
+    let Some((host, port)) = split_host_port(addr) else { return addr.into() };
     let host = if host.is_empty() || host == "0.0.0.0" || host == "::" { "127.0.0.1" } else { host };
     crate::channels::join_host_port(host, port)
 }
@@ -226,7 +233,8 @@ pub(crate) fn start_daemon(exe: &Path, args: &[String], stdout: &mut impl Write,
         Err(e) => return fail(stderr, &e),
     };
     let pid = child.id() as i32;
-    let addr = listen_addr(args);
+    let addrs = listen_addrs(args);
+    let shown = addrs.join(", ");
     let deadline = Instant::now() + DAEMON_WAIT;
     loop {
         if let Ok(Some(_)) = child.try_wait() {
@@ -234,12 +242,12 @@ pub(crate) fn start_daemon(exe: &Path, args: &[String], stdout: &mut impl Write,
             return 1;
         }
         if Instant::now() > deadline {
-            let _ = writeln!(stderr, "osewa server: not listening on {addr} after {DAEMON_WAIT:?}; see {}", log_path().display());
+            let _ = writeln!(stderr, "osewa server: not listening on {shown} after {DAEMON_WAIT:?}; see {}", log_path().display());
             return 1;
         }
         std::thread::sleep(Duration::from_millis(50));
-        if running_server() == Some(pid) && our_server_at(&addr) {
-            let _ = writeln!(stdout, "osewa server: started (pid {pid}, {addr}, log {})", log_path().display());
+        if running_server() == Some(pid) && addrs.iter().any(|a| our_server_at(a)) {
+            let _ = writeln!(stdout, "osewa server: started (pid {pid}, {shown}, log {})", log_path().display());
             // Reaped by init once we exit; a long-lived caller (a test)
             // reaps it here when it ends.
             std::thread::spawn(move || child.wait());

@@ -256,7 +256,7 @@ fn run_server() {
     assert_eq!(cli::main(&args(&["--listen", "256.0.0.1:x"])), 1, "bad listen address");
     run(async {
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let serving = tokio::task::spawn_local(cli::serve("127.0.0.1:0".into(), sandboxed(Default::default()), async {
+        let serving = tokio::task::spawn_local(cli::serve(vec!["127.0.0.1:0".into()], sandboxed(Default::default()), async {
             let _ = stop_rx.await;
         }));
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -405,5 +405,108 @@ fn quic_on_stop() {
         assert!(!matches!(r, Ok(Ok(_))), "a stopped server took a QUIC connection");
         let r = tokio::time::timeout(Duration::from_secs(5), serving).await.expect("server did not stop");
         assert_eq!(r.unwrap(), Ok(()));
+    });
+}
+
+/// #28: multiple --listen addresses bind both TCP and QUIC on every address,
+/// and each listener's WELCOME advertises its own QUIC port.
+#[test]
+fn multi_listen_serves_all_and_quic() {
+    use osewa_carrier::quic;
+    let _d = ServerDirs::new();
+    run(async {
+        let p1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let a1 = format!("127.0.0.1:{p1}");
+        let a2 = format!("127.0.0.1:{p2}");
+        let (listen, cfg) = cli::parse(&args(&["--listen", &a1, "--listen", &a2])).unwrap();
+        assert_eq!(listen, vec![a1.clone(), a2.clone()]);
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::task::spawn_local(cli::serve(listen, sandboxed(cfg), async {
+            let _ = stop_rx.await;
+        }));
+        let dev = osewa_auth::Identity::generate();
+        osewa_auth::Devices::new(osewa_auth::devices_path())
+            .add(osewa_auth::Device { name: "test".into(), key: osewa_auth::encode_key(&dev.public()) })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(&a1).await.is_err() || tokio::net::TcpStream::connect(&a2).await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "server did not listen on both addresses");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let srv_key = osewa_auth::Identity::load_or_create(&osewa_auth::identity_path()).unwrap().public();
+        for (addr, port) in [(&a1, p1), (&a2, p2)] {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(osewa_auth::client_config(&dev, srv_key)));
+            let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap().to_owned();
+            let s = tls.connect(name, tcp).await.unwrap();
+            let ws = osewa_carrier::ws::dial(s, "127.0.0.1").await.unwrap();
+            let hello = wire::Hello { client_id: format!("ws-{port}"), ..Default::default() };
+            ws.write(&wire::json(wire::TYPE_HELLO, 0, &hello).marshal()).await.unwrap();
+            let f = wire::Frame::unmarshal(&tokio::time::timeout(WAIT, ws.read()).await.unwrap().unwrap()).unwrap();
+            let w: wire::Welcome = f.decode().unwrap();
+            assert_eq!(w.carriers.first().map(|c| c.port), Some(port.into()), "WS WELCOME on {addr}: {:?}", w.carriers);
+            let _ = ws.close_now();
+
+            let c = tokio::time::timeout(WAIT, quic::dial(addr, osewa_auth::client_config(&dev, srv_key), quic::Congestion::Cubic))
+                .await
+                .unwrap()
+                .unwrap();
+            let hello = wire::Hello { client_id: format!("q-{port}"), ..Default::default() };
+            c.write(&wire::json(wire::TYPE_HELLO, 0, &hello).marshal()).await.unwrap();
+            let f = wire::Frame::unmarshal(&tokio::time::timeout(WAIT, c.read()).await.unwrap().unwrap()).unwrap();
+            let w: wire::Welcome = f.decode().unwrap();
+            assert_eq!(w.carriers.first().map(|c| c.port), Some(port.into()), "QUIC WELCOME on {addr}: {:?}", w.carriers);
+        }
+        stop_tx.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// #28: an address that isn't up yet (EADDRNOTAVAIL) doesn't stop the server
+/// from starting; it retries until the address appears and then serves it.
+#[test]
+fn unavailable_listen_retries_until_up() {
+    let _d = ServerDirs::new();
+    run(async {
+        let p1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let p2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let a1 = format!("127.0.0.1:{p1}");
+        let a2 = format!("127.0.0.1:{p2}");
+        let attempts = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let a2_match = a2.clone();
+        let attempts_c = attempts.clone();
+        let bind_fn = std::rc::Rc::new(move |addr: String| {
+            let a2_match = a2_match.clone();
+            let attempts = attempts_c.clone();
+            Box::pin(async move {
+                if addr == a2_match {
+                    let n = attempts.get() + 1;
+                    attempts.set(n);
+                    if n < 3 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable));
+                    }
+                }
+                tokio::net::TcpListener::bind(&addr).await
+            }) as crate::LocalBoxFuture<'static, std::io::Result<tokio::net::TcpListener>>
+        });
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::task::spawn_local(cli::serve_with(
+            vec![a1.clone(), a2.clone()],
+            sandboxed(Default::default()),
+            async {
+                let _ = stop_rx.await;
+            },
+            bind_fn,
+            Duration::from_millis(25),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(&a1).await.is_err() || tokio::net::TcpStream::connect(&a2).await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "retried address never came up (attempts={})", attempts.get());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(attempts.get() >= 3, "expected retries before bind succeeded");
+        stop_tx.send(()).unwrap();
+        serving.await.unwrap().unwrap();
     });
 }

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::cli::Out;
-use crate::daemon::{listen_addr, lock_server, log_path, our_server_at, running_server, server_main, start_daemon};
+use crate::daemon::{listen_addrs, lock_server, log_path, our_server_at, running_server, server_main, start_daemon};
 use crate::service::Service;
 
 fn free_port() -> String {
@@ -62,17 +62,22 @@ fn server_lock() {
 }
 
 #[test]
-fn listen_addrs() {
+fn listen_addrs_parsing() {
+    let (mut keep, mut g) = (Vec::new(), EnvGuard::new());
+    g.host_dirs(&mut keep);
     for (a, want) in [
-        ("", "127.0.0.1:7322"),
-        ("--listen :9000", "127.0.0.1:9000"),
-        ("--listen=10.0.0.2:1", "10.0.0.2:1"),
-        ("--name x -listen 0.0.0.0:5", "127.0.0.1:5"),
-        ("--listen [::]:6", "127.0.0.1:6"),
+        ("", vec!["127.0.0.1:7322"]),
+        ("--listen :9000", vec!["127.0.0.1:9000"]),
+        ("--listen=10.0.0.2:1", vec!["10.0.0.2:1"]),
+        ("--name x -listen 0.0.0.0:5", vec!["127.0.0.1:5"]),
+        ("--listen [::]:6", vec!["127.0.0.1:6"]),
+        ("--listen 127.0.0.1:7322 --listen 100.101.102.103:7322", vec!["127.0.0.1:7322", "100.101.102.103:7322"]),
     ] {
         let a: Vec<String> = a.split_whitespace().map(String::from).collect();
-        assert_eq!(listen_addr(&a), want, "{a:?}");
+        assert_eq!(listen_addrs(&a), want, "{a:?}");
     }
+    osewa_paths::save_listen(&["127.0.0.1:7400".into(), "100.101.102.103:7400".into()]).unwrap();
+    assert_eq!(listen_addrs(&[]), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
 }
 
 /// --daemon starts one detached server, says so, and starts no second one;
@@ -156,6 +161,28 @@ fn service_systemd() {
     sv.uninstall().unwrap();
     assert!(!home.path().join(".config/systemd/user/osewa.service").exists(), "unit left behind");
     assert_eq!(ran.lock().unwrap()[0], "systemctl --user disable --now osewa.service");
+}
+
+/// #28: `service install` accepts multiple --listen flags, persists them, and
+/// a later bare `service install` (e.g. from `osewa login`) preserves them.
+#[test]
+fn service_install_persists_multi_listen() {
+    let (mut keep, mut g) = (Vec::new(), EnvGuard::new());
+    g.host_dirs(&mut keep);
+    g.set("XDG_CONFIG_HOME", "");
+    let home = TempDir::new();
+    let ran = Arc::new(Mutex::new(Vec::new()));
+    let mut sv = service("linux", home.path(), "/home/u/.local/bin/osewa", Buf::default(), ran, never);
+    sv.install(&args(&["--listen", "127.0.0.1:7322", "--listen", "100.101.102.103:7322"])).unwrap();
+    let unit = std::fs::read_to_string(home.path().join(".config/systemd/user/osewa.service")).unwrap();
+    assert!(unit.contains("\"--listen\" \"127.0.0.1:7322\" \"--listen\" \"100.101.102.103:7322\""), "unit: {unit}");
+    assert_eq!(osewa_paths::listen_addrs(), vec!["127.0.0.1:7322", "100.101.102.103:7322"]);
+
+    // Reinstalling without --listen (as `osewa login --service` does) keeps
+    // the persisted listen file intact.
+    sv.install(&[]).unwrap();
+    assert_eq!(osewa_paths::listen_addrs(), vec!["127.0.0.1:7322", "100.101.102.103:7322"]);
+    assert_eq!(osewa_paths::server_listen(), vec!["127.0.0.1:7322", "100.101.102.103:7322"]);
 }
 
 #[test]
