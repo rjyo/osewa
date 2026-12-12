@@ -34,3 +34,10 @@ png = "0.18"
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+
+# ld 27106.1 (Xcode 27.2) leaves LC_SYMTAB's string pool 4 bytes off 8 when
+# stripping debuginfo (-Wl,-S) from a dylib with an odd indirect symbol count,
+# which dyld refuses ("mis-aligned LINKEDIT string pool"). Keep host proc-macro
+# dylibs unstripped in release builds without changing shipped artifacts.
+[profile.release.build-override]
+strip = "none"
