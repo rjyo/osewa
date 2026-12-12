@@ -19,7 +19,7 @@ pub(crate) fn enroll_args(args: &[String]) -> Vec<String> {
         let a = a.trim_start_matches('-');
         a == "port" || a.starts_with("port=")
     });
-    if given || !osewa_paths::listen_addrs().is_empty() {
+    if given || !matches!(osewa_paths::listen_addrs(), Ok(v) if v.is_empty()) {
         return args.to_vec();
     }
     // The saved port too: someone may have taken it while our server was

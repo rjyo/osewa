@@ -293,7 +293,6 @@ impl Server {
                 .iter()
                 .find(|a| **a == local || (a.ip().is_unspecified() && a.port() == local.port()))
                 .map(|a| a.port())
-                .or_else(|| (st.quic_addrs.len() == 1).then_some(st.quic_addrs[0].port()))
                 .unwrap_or(0),
             _ => st.quic_port,
         };

@@ -162,7 +162,7 @@ pub(crate) fn running_server() -> Option<i32> {
 
 /// Where the server will listen, from its flags (else persisted config),
 /// each made dialable on this machine.
-pub(crate) fn listen_addrs(args: &[String]) -> Vec<String> {
+pub(crate) fn listen_addrs(args: &[String]) -> Result<Vec<String>, String> {
     let mut addrs = Vec::new();
     for (i, a) in args.iter().enumerate() {
         if (a == "--listen" || a == "-listen") && i + 1 < args.len() {
@@ -172,9 +172,9 @@ pub(crate) fn listen_addrs(args: &[String]) -> Vec<String> {
         }
     }
     if addrs.is_empty() {
-        addrs = osewa_paths::server_listen();
+        addrs = osewa_paths::server_listen().map_err(|e| format!("reading {}: {e}", osewa_paths::listen_path().display()))?;
     }
-    addrs.into_iter().map(|a| dialable(&a)).collect()
+    Ok(addrs.into_iter().map(|a| dialable(&a)).collect())
 }
 
 fn dialable(addr: &str) -> String {
@@ -208,6 +208,10 @@ pub(crate) fn start_daemon(exe: &Path, args: &[String], stdout: &mut impl Write,
         let _ = writeln!(stderr, "osewa server: {e}");
         1
     };
+    let addrs = match listen_addrs(args) {
+        Ok(a) => a,
+        Err(e) => return fail(stderr, &e),
+    };
     let log = match open_log() {
         Ok(f) => f,
         Err(e) => return fail(stderr, &e),
@@ -233,7 +237,6 @@ pub(crate) fn start_daemon(exe: &Path, args: &[String], stdout: &mut impl Write,
         Err(e) => return fail(stderr, &e),
     };
     let pid = child.id() as i32;
-    let addrs = listen_addrs(args);
     let shown = addrs.join(", ");
     let deadline = Instant::now() + DAEMON_WAIT;
     loop {

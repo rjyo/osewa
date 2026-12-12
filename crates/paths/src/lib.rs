@@ -56,10 +56,16 @@ pub fn listen_path() -> PathBuf {
 }
 
 /// The listen addresses saved in [`listen_path`], ignoring blank lines and
-/// `#` comments; empty when no file is present or it lists none.
-pub fn listen_addrs() -> Vec<String> {
-    let Ok(s) = fs::read_to_string(listen_path()) else { return Vec::new() };
-    s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect()
+/// `#` comments; empty when the file does not exist or lists none. Returns
+/// an error if the file exists but cannot be read, so a restricted server
+/// never silently falls back to wildcard binding.
+pub fn listen_addrs() -> io::Result<Vec<String>> {
+    let s = match fs::read_to_string(listen_path()) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect())
 }
 
 /// Saves listen addresses to [`listen_path`] (one per line), creating the
@@ -92,20 +98,22 @@ pub fn save_listen(addrs: &[String]) -> io::Result<()> {
 
 /// The addresses this user's server listens on unless told otherwise: the
 /// ones in [`listen_path`], else `:<port>` using [`server_port`].
-pub fn server_listen() -> Vec<String> {
-    let addrs = listen_addrs();
+pub fn server_listen() -> io::Result<Vec<String>> {
+    let addrs = listen_addrs()?;
     if !addrs.is_empty() {
-        return addrs;
+        return Ok(addrs);
     }
-    vec![format!(":{}", server_port())]
+    Ok(vec![format!(":{}", server_port())])
 }
 
 /// The port this user's server listens on unless told otherwise: the port of
 /// the first address in [`listen_path`], else [`port_path`], else
 /// [`DEFAULT_PORT`].
 pub fn server_port() -> u16 {
-    if let Some(p) = listen_addrs().first().and_then(|a| port_of(a)) {
-        return p;
+    if let Ok(addrs) = listen_addrs() {
+        if let Some(p) = addrs.first().and_then(|a| port_of(a)) {
+            return p;
+        }
     }
     fs::read_to_string(port_path()).ok().and_then(|s| s.trim().parse().ok()).filter(|&p| p != 0).unwrap_or(DEFAULT_PORT)
 }
@@ -209,21 +217,26 @@ mod tests {
         let d = tmp("listen");
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         set("OSEWA_CONFIG_DIR", d.to_str().unwrap());
-        assert_eq!(listen_addrs(), Vec::<String>::new());
-        assert_eq!(server_listen(), vec![format!(":{DEFAULT_PORT}")]);
+        assert_eq!(listen_addrs().unwrap(), Vec::<String>::new());
+        assert_eq!(server_listen().unwrap(), vec![format!(":{DEFAULT_PORT}")]);
 
         save_listen(&["127.0.0.1:7400".into(), "100.101.102.103:7400".into()]).unwrap();
-        assert_eq!(listen_addrs(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
-        assert_eq!(server_listen(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
+        assert_eq!(listen_addrs().unwrap(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
+        assert_eq!(server_listen().unwrap(), vec!["127.0.0.1:7400", "100.101.102.103:7400"]);
         assert_eq!(server_port(), 7400);
 
         fs::write(listen_path(), "\n# loopback and tailscale\n  [::1]:7500 \n\n").unwrap();
-        assert_eq!(server_listen(), vec!["[::1]:7500"]);
+        assert_eq!(server_listen().unwrap(), vec!["[::1]:7500"]);
         assert_eq!(server_port(), 7500);
 
         fs::write(listen_path(), "# empty\n\n").unwrap();
-        assert_eq!(server_listen(), vec![format!(":{DEFAULT_PORT}")]);
+        assert_eq!(server_listen().unwrap(), vec![format!(":{DEFAULT_PORT}")]);
         assert_eq!(server_port(), DEFAULT_PORT);
+
+        fs::set_permissions(listen_path(), fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(listen_addrs().is_err(), "unreadable listen file must error");
+        assert!(server_listen().is_err(), "unreadable listen file must not fall back");
+        fs::set_permissions(listen_path(), fs::Permissions::from_mode(0o600)).unwrap();
         set("OSEWA_CONFIG_DIR", "");
     }
 

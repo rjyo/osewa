@@ -510,3 +510,73 @@ fn unavailable_listen_retries_until_up() {
         serving.await.unwrap().unwrap();
     });
 }
+
+/// When one listener's UDP port is occupied, its TCP WELCOME must not
+/// advertise another listener's QUIC port.
+#[test]
+fn multi_listen_occupied_udp_does_not_advertise_other_quic_port() {
+    let _d = ServerDirs::new();
+    run(async {
+        let p1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Hold a UDP port so TCP can still bind it, while QUIC cannot.
+        let held_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let p2 = held_udp.local_addr().unwrap().port();
+        let a1 = format!("127.0.0.1:{p1}");
+        let a2 = format!("127.0.0.1:{p2}");
+        let (listen, cfg) = cli::parse(&args(&["--listen", &a1, "--listen", &a2])).unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::task::spawn_local(cli::serve(listen, sandboxed(cfg), async {
+            let _ = stop_rx.await;
+        }));
+        let dev = osewa_auth::Identity::generate();
+        osewa_auth::Devices::new(osewa_auth::devices_path())
+            .add(osewa_auth::Device { name: "test".into(), key: osewa_auth::encode_key(&dev.public()) })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::net::TcpStream::connect(&a1).await.is_err() || tokio::net::TcpStream::connect(&a2).await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "server did not listen on both addresses");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let srv_key = osewa_auth::Identity::load_or_create(&osewa_auth::identity_path()).unwrap().public();
+        let welcome_ports = |addr: &str| {
+            let addr = addr.to_string();
+            let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(osewa_auth::client_config(&dev, srv_key)));
+            async move {
+                let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap().to_owned();
+                let s = tls.connect(name, tcp).await.unwrap();
+                let ws = osewa_carrier::ws::dial(s, "127.0.0.1").await.unwrap();
+                let hello = wire::Hello { client_id: format!("ws-{addr}"), ..Default::default() };
+                ws.write(&wire::json(wire::TYPE_HELLO, 0, &hello).marshal()).await.unwrap();
+                let f = wire::Frame::unmarshal(&tokio::time::timeout(WAIT, ws.read()).await.unwrap().unwrap()).unwrap();
+                let w: wire::Welcome = f.decode().unwrap();
+                let _ = ws.close_now();
+                w.carriers
+            }
+        };
+        // Listener 1 has QUIC on p1; listener 2's UDP is occupied so it must
+        // advertise no QUIC carrier (not p1).
+        let c1 = welcome_ports(&a1).await;
+        assert_eq!(c1.first().map(|c| c.port), Some(p1.into()), "listener 1 carriers: {c1:?}");
+        let c2 = welcome_ports(&a2).await;
+        assert!(c2.is_empty(), "listener 2 advertised another listener's QUIC port: {c2:?}");
+
+        drop(held_udp);
+        stop_tx.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+    });
+}
+
+/// An unreadable `listen` file must error rather than silently falling back
+/// to wildcard binding.
+#[test]
+fn unreadable_listen_file_does_not_fallback_to_wildcard() {
+    use std::os::unix::fs::PermissionsExt;
+    let _d = ServerDirs::new();
+    let p = osewa_paths::listen_path();
+    osewa_paths::save_listen(&["127.0.0.1:7322".into()]).unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = cli::parse(&[]);
+    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    assert!(res.is_err(), "unreadable listen file silently fell back: {:?}", res.map(|(l, _)| l));
+}

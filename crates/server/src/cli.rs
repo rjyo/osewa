@@ -75,9 +75,9 @@ pub fn check_args(args: &[String]) -> Result<(), String> {
 }
 
 pub(crate) fn parse(args: &[String]) -> Result<(Vec<String>, Config), String> {
-    let default_listen = osewa_paths::server_listen();
+    let usage_default = osewa_paths::server_listen().map(|v| v.join(", ")).unwrap_or_else(|_| format!(":{}", osewa_paths::server_port()));
     let mut fs = osewa_flag::FlagSet::new("server");
-    fs.value("listen", &default_listen.join(", "), "address to listen on (repeatable)")
+    fs.value("listen", &usage_default, "address to listen on (repeatable)")
         .value("name", "", "server name reported to clients (default hostname)")
         .bool("no-compress", false, "don't compress what is sent to clients")
         .bool("no-forward", false, "refuse forward.open (TCP forwarding)")
@@ -89,7 +89,7 @@ pub(crate) fn parse(args: &[String]) -> Result<(Vec<String>, Config), String> {
     }
     let listen = match p.all("listen") {
         v if !v.is_empty() => v,
-        _ => default_listen,
+        _ => osewa_paths::server_listen().map_err(|e| format!("reading {}: {e}", osewa_paths::listen_path().display()))?,
     };
     if listen.iter().any(|a| a.trim().is_empty()) {
         return Err("empty --listen address".into());
