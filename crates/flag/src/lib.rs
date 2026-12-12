@@ -42,6 +42,7 @@ pub struct FlagSet {
 #[derive(Debug, Clone, Default)]
 pub struct Parsed {
     values: BTreeMap<String, String>,
+    all: BTreeMap<String, Vec<String>>,
     set: Vec<String>,
     pub args: Vec<String>,
 }
@@ -120,6 +121,7 @@ impl FlagSet {
                     }
                 },
             };
+            p.all.entry(name.into()).or_default().push(value.clone());
             p.values.insert(name.into(), value);
             p.set.push(name.into());
             i += 1;
@@ -140,6 +142,12 @@ fn parse_bool(s: &str) -> Option<bool> {
 impl Parsed {
     pub fn str(&self, name: &str) -> String {
         self.values.get(name).cloned().unwrap_or_default()
+    }
+
+    /// Every value given on the command line for `name`, in order; empty when
+    /// the flag wasn't passed.
+    pub fn all(&self, name: &str) -> Vec<String> {
+        self.all.get(name).cloned().unwrap_or_default()
     }
 
     pub fn bool(&self, name: &str) -> bool {
@@ -297,6 +305,10 @@ mod tests {
         assert!(set().parse(&["-h"]).is_err());
         assert_eq!(set().parse(&["-"]).unwrap().args, ["-"]);
         assert!(set().usage().contains("-cols value"));
+        let p = set().parse(&["--run", "/a", "-run=/b"]).unwrap();
+        assert_eq!(p.all("run"), vec!["/a", "/b"]);
+        assert_eq!(p.str("run"), "/b");
+        assert!(p.all("cols").is_empty());
     }
 
     #[test]

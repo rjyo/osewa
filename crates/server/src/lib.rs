@@ -232,6 +232,9 @@ struct State {
     closed: bool,
     /// The UDP port QUIC serves, advertised in WELCOME; 0 for none.
     quic_port: u16,
+    /// Bound QUIC socket addresses, so multi-listener servers advertise the
+    /// QUIC port matching the listener a client connected to.
+    quic_addrs: Vec<SocketAddr>,
     /// One lock per (creator, tag) a create is working on, so two creates
     /// of one tag can't both start a holder.
     tags: HashMap<(String, String), Rc<tokio::sync::Mutex<()>>>,
@@ -276,8 +279,23 @@ impl Server {
     }
 
     /// What WELCOME advertises besides the carrier the client came in on.
+    #[cfg(test)]
     fn carriers(&self) -> Vec<wire::Carrier> {
-        let port = self.st.borrow().quic_port;
+        self.carriers_for(None)
+    }
+
+    /// What WELCOME advertises for a client that connected to `local`.
+    fn carriers_for(&self, local: Option<SocketAddr>) -> Vec<wire::Carrier> {
+        let st = self.st.borrow();
+        let port = match local {
+            Some(local) if !st.quic_addrs.is_empty() => st
+                .quic_addrs
+                .iter()
+                .find(|a| **a == local || (a.ip().is_unspecified() && a.port() == local.port()))
+                .map(|a| a.port())
+                .unwrap_or(0),
+            _ => st.quic_port,
+        };
         if port == 0 {
             return Vec::new();
         }
@@ -364,12 +382,19 @@ impl Server {
         let (id, devs) = (self.cfg.identity.as_ref().unwrap(), self.cfg.devices.as_ref().unwrap());
         let tls = osewa_auth::server_config(id, devs);
         let cfg = quic::server_config(tls, !self.cfg.no_compress, quic::Congestion::from_env())?;
-        let port = sock.local_addr()?.port();
+        let local_addr = sock.local_addr()?;
+        let port = local_addr.port();
         let ep = quic::endpoint(sock, Some(cfg))?;
         if self.is_closed() {
             return Ok(());
         }
-        self.set_quic_port(port);
+        {
+            let mut st = self.st.borrow_mut();
+            if st.quic_port == 0 {
+                st.quic_port = port;
+            }
+            st.quic_addrs.push(local_addr);
+        }
         loop {
             let incoming = tokio::select! {
                 i = ep.accept() => i,

@@ -157,7 +157,7 @@ impl Client {
                 server: self.srv.cfg.name.clone(),
                 snapshot_version: osewa_ghostty::SNAPSHOT_VERSION,
                 ghostty: osewa_ghostty::COMMIT.into(),
-                carriers: self.srv.carriers(),
+                carriers: self.srv.carriers_for(self.conn.addrs().map(|(_, local)| local)),
                 features: offered,
             },
         ));
